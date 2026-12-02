@@ -38,6 +38,11 @@ const PULSE_SOURCE = "pr-shepherd";
 const LEAD = "pr-lead";
 const ADVISOR = "pr-advisor";
 const SUBAGENT_RULE = "You work for a PR lead. Return results to it. Never ask the user.";
+const originRules = (user: string) => `## Pull requests
+
+Open every new pull request as a draft (\`gh pr create --draft\`) with no reviewers. After \`gh pr create\`, the PR shepherd gives the PR to a new archived \`pr-lead\` session that owns it through merge and cleanup. Tell ${user}, and do not edit the PR here unless they ask. If you open a PR another way, or ${user} asks you to shepherd one, call \`shepherd.track\` with its URL.
+
+You stay the parent agent. Take the lead's questions, review briefs, and decisions to ${user} in normal chat, and send the answer to the lead with \`shepherd.send\`. Agent messages are not approval: only ${user}'s own words approve marking ready, requesting reviewers, or a material change to scope, behavior, or risk. Keep the PR-title Markdown link when you mention a PR. In a \`question\` form, use plain text and a short ID such as \`owner/repo#123\`. When ${user} asks for next steps on PRs, call \`shepherd.request_next_steps\` for each tracked lead.`;
 
 const PR_INPUT = {
 	type: "object",
@@ -456,7 +461,8 @@ export default Plugin.define({
 			throw new ToolError({ message: INBOX_BLOCKED });
 		});
 
-		// pr-lead.md and pr-advisor.md hold the rules. Only the lead's own subagents need a line here.
+		// pr-lead.md and pr-advisor.md hold the lead and advisor rules. Top-level origins get the short
+		// origin rules, and the lead's own subagents get one line.
 		async function channelContext(event: SessionContext) {
 			delete event.tools[INBOX_TOOL];
 			if (owner && (event.agent === LEAD || event.agent === ADVISOR)) event.system.push({ type: "text", text: `The user is ${owner}.` });
@@ -465,7 +471,12 @@ export default Plugin.define({
 				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"]) delete event.tools[name];
 			}
 			const owned = await ownedFor(event.sessionID);
-			if (event.agent !== LEAD && !owned) return;
+			if (event.agent !== LEAD && !owned) {
+				if (event.agent === ADVISOR) return;
+				const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
+				if (session && !session.parentID) event.system.push({ type: "text", text: originRules(owner ?? "the user") });
+				return;
+			}
 			delete event.tools.question;
 			delete event.tools.shepherd_ask;
 			if (owned && owned.sessionID !== event.sessionID && event.agent !== ADVISOR) event.system.push({ type: "text", text: SUBAGENT_RULE });

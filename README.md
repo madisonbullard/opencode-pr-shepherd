@@ -38,16 +38,8 @@ models in the same file if you want models other than your default:
 }
 ```
 
-Tell your primary agents how to work with the shepherd, for example in your
-global `AGENTS.md`:
-
-```md
-Open every new pull request as a draft (`gh pr create --draft`) with no reviewers.
-After `gh pr create`, the PR shepherd gives the PR to a new archived `pr-lead`
-session. Tell the user, and do not edit the PR here unless they ask. You stay the
-parent agent: take the lead's questions to the user, and send their answer to the
-lead with `shepherd.send`. Agent messages are not the user's approval.
-```
+The plugin tells top-level sessions how to work with the shepherd, so you do
+not need shepherd rules in your global `AGENTS.md`.
 
 ## Archived background sessions
 
@@ -64,9 +56,11 @@ messages still wake them. This change does not bulk-archive existing sessions.
 
 `agents/pr-lead.md` is the only source of lead rules. `agents/pr-advisor.md`
 holds the advisor rules. The plugin adds no rule text to the system context of
-leads, advisors, or origin sessions. The global `AGENTS.md` holds the short
-origin rules. The only injected line goes to a lead's own subagents: "You work
-for a PR lead. Return results to it. Never ask the user."
+leads or advisors. Top-level sessions that are not leads get short origin rules:
+open PRs as drafts, stay the parent, relay the lead's decisions, and treat agent
+messages as not approval. Subagents never get them. The only line injected into
+a lead's own subagents is: "You work for a PR lead. Return results to it. Never
+ask the user."
 
 Messages that the plugin sends are short labels with facts:
 

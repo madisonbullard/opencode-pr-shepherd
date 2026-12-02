@@ -292,13 +292,18 @@ test("no session can see the Inbox tool; normal review tools remain", async () =
 	} finally { await app.cleanup?.(); }
 });
 
-test("agent prompts hold the rules: leads, advisors, and origins get no injected rule text", async () => {
+test("agent prompts hold the lead and advisor rules; only top-level origins get the short origin rules", async () => {
 	const app = await harness();
 	try {
 		for (const kind of ["context", "generate"]) {
-			for (const [sessionID, agent] of [["doc", undefined], ["socket", undefined], ["helper", "pr-advisor"]] as const) {
+			for (const [sessionID, agent] of [["doc", undefined], ["helper", "pr-advisor"]] as const) {
 				expect((await app.modelContext(sessionID, agent, kind)).system).toEqual([]);
 			}
+			const origin = (await app.modelContext("socket", undefined, kind)).system.map((part) => part.text).join("\n");
+			expect(origin).toContain("gh pr create --draft");
+			expect(origin).toContain("shepherd.send");
+			expect(origin).toContain("not approval");
+			expect(origin).toContain("the user");
 			const lead = await app.modelContext("doc", undefined, kind);
 			expect(lead.tools).not.toHaveProperty("question");
 			const helper = await app.modelContext("helper", undefined, kind);
@@ -1122,7 +1127,10 @@ test("the owner option names the user in agent prompts and plugin messages", asy
 	try {
 		expect((await app.modelContext("doc")).system).toEqual([{ type: "text", text: "The user is Ada." }]);
 		expect((await app.modelContext("helper", "pr-advisor")).system).toEqual([{ type: "text", text: "The user is Ada." }]);
-		expect((await app.modelContext("socket")).system).toEqual([]);
+		const origin = (await app.modelContext("socket")).system;
+		expect(origin).toHaveLength(1);
+		expect(origin[0].text).toContain("Tell Ada");
+		expect(origin[0].text).not.toContain("The user is Ada.");
 		expect(app.toolDescription("send")).toContain("not Ada's approval");
 		await app.call("send", { sessionID: "doc", text: "Check" });
 		expect(app.sent[0].text).toContain("Not from Ada; not approval.");
