@@ -1,0 +1,159 @@
+export const TRACKED = "pr/";
+export const INBOX_TOOL = "plannotator_inbox";
+
+export type PullRequest = {
+	owner: string;
+	repo: string;
+	number: number;
+	url: string;
+	title: string;
+};
+
+export type Tracked = {
+	pr: PullRequest;
+	sessionID: string;
+	// The session that opened or handed over the PR. The lead sends it needed updates.
+	origin: string | null;
+	trackedAt: string;
+};
+
+export function key(pr: Pick<PullRequest, "owner" | "repo" | "number">): string {
+	return `${pr.owner}/${pr.repo}/${pr.number}`.toLowerCase();
+}
+
+export function label(pr: Pick<PullRequest, "owner" | "repo" | "number">): string {
+	return `${pr.owner}/${pr.repo}#${pr.number}`;
+}
+
+const URL_PATTERN = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)/;
+
+export function words(command: string): string[] {
+	const result: string[] = [];
+	const pattern = /"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+)/g;
+	for (const match of command.matchAll(pattern)) result.push(match[1] ?? match[2] ?? match[3]);
+	return result;
+}
+
+// Splits a shell command at ;, &, |, and newlines that are outside quotes.
+export function segments(command: string): string[] {
+	const result: string[] = [];
+	let current = "";
+	let quote: string | null = null;
+	for (let index = 0; index < command.length; index++) {
+		const char = command[index];
+		if (quote) {
+			if (char === "\\" && quote === '"') {
+				current += char + (command[++index] ?? "");
+				continue;
+			}
+			if (char === quote) quote = null;
+			current += char;
+		} else if (char === '"' || char === "'") {
+			quote = char;
+			current += char;
+		} else if (char === ";" || char === "&" || char === "|" || char === "\n") {
+			result.push(current);
+			current = "";
+		} else {
+			current += char;
+		}
+	}
+	result.push(current);
+	return result.filter((segment) => segment.trim() !== "");
+}
+
+// The PR URL from a successful `gh pr create`, wherever it is in a compound shell command.
+export function createdPullRequest(command: string, output: string): string | undefined {
+	const creates = segments(command).some((segment) => {
+		const parts = words(segment);
+		let start = 0;
+		while (parts[start] === "env" || parts[start] === "command" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(parts[start] ?? "")) start++;
+		return parts[start] === "gh" && parts[start + 1] === "pr" && parts[start + 2] === "create";
+	});
+	if (!creates) return undefined;
+	return /https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/.exec(output)?.[0];
+}
+
+export function isPullRequestURL(value: string): boolean {
+	return URL_PATTERN.test(value);
+}
+
+export function parsePullRequest(output: string): PullRequest {
+	const view: { url?: unknown; title?: unknown } = JSON.parse(output);
+	const url = typeof view.url === "string" ? view.url : "";
+	const match = URL_PATTERN.exec(url);
+	if (!match) throw new Error(`gh returned no pull request URL: ${output.slice(0, 200)}`);
+	return {
+		owner: match[1],
+		repo: match[2],
+		number: Number(match[3]),
+		url,
+		title: typeof view.title === "string" ? view.title : "",
+	};
+}
+
+export function prArgument(input: unknown): string {
+	const value = typeof input === "object" && input !== null && "pr" in input ? input.pr : undefined;
+	if (typeof value !== "string" || value.trim() === "") throw new Error("pr must be a non-empty string");
+	return value.trim();
+}
+
+export function decodeTracked(value: unknown): Tracked | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const entry: Partial<Tracked> = value;
+	const pr = entry.pr;
+	if (
+		!pr ||
+		typeof pr.owner !== "string" ||
+		typeof pr.repo !== "string" ||
+		typeof pr.number !== "number" ||
+		typeof pr.url !== "string" ||
+		typeof entry.sessionID !== "string" ||
+		typeof entry.trackedAt !== "string"
+	) {
+		return undefined;
+	}
+	const title = typeof pr.title === "string" ? pr.title : "";
+	return {
+		pr: { owner: pr.owner, repo: pr.repo, number: pr.number, url: pr.url, title },
+		sessionID: entry.sessionID,
+		origin: typeof entry.origin === "string" ? entry.origin : null,
+		trackedAt: entry.trackedAt,
+	};
+}
+
+const ENTITIES = new Map([
+	["&amp;", "&"],
+	["&lt;", "<"],
+	["&gt;", ">"],
+	["&quot;", '"'],
+	["&#39;", "'"],
+]);
+
+export function summary(body: string, limit = 140): string {
+	const line = body
+		.replace(/<!--[\s\S]*?-->/g, "")
+		.split("\n")
+		.map((part) =>
+			part
+				.replace(/<[^>]*>/g, "")
+				.replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => ENTITIES.get(entity) ?? entity)
+				.replace(/^[#>*\-\s]+/, "")
+				.replaceAll("**", "")
+				.trim(),
+		)
+		.find((part) => part.length > 0 && !part.startsWith(":::"));
+	if (!line) return "Needs your attention";
+	return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
+}
+
+export function describe(entries: readonly (Tracked & { originTitle?: string })[]): string {
+	if (entries.length === 0) return "No tracked pull requests.";
+	const sorted = [...entries].sort((a, b) => a.trackedAt.localeCompare(b.trackedAt));
+	return sorted
+		.map((entry) => {
+			const origin = entry.origin ?? entry.sessionID;
+			return `- ${label(entry.pr)} ${entry.pr.title}\n  ${entry.pr.url}\n  lead session ${entry.sessionID}\n  origin ${origin}: ${entry.originTitle ?? "title unavailable"}`;
+		})
+		.join("\n");
+}

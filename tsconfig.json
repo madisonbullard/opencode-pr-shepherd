@@ -1,0 +1,13 @@
+{
+	"compilerOptions": {
+		"lib": ["ES2024", "DOM"],
+		"module": "preserve",
+		"moduleResolution": "bundler",
+		"noEmit": true,
+		"skipLibCheck": true,
+		"strict": true,
+		"allowImportingTsExtensions": true,
+		"types": ["node"]
+	},
+	"include": ["src/core.ts", "src/index.ts"]
+}

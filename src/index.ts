@@ -1,0 +1,750 @@
+import { appendFileSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { Plugin } from "@opencode/plugin";
+import type { SessionContext } from "@opencode/plugin/promise/session";
+import { Error as ToolError } from "@opencode/plugin/promise/tool";
+import { exec } from "./command";
+import {
+	createdPullRequest,
+	decodeTracked,
+	describe,
+	INBOX_TOOL,
+	key,
+	label,
+	parsePullRequest,
+	prArgument,
+	segments,
+	TRACKED,
+	words,
+	type PullRequest,
+	type Tracked,
+} from "./core";
+import { pin, wake } from "./coordinator";
+import { snapshots, type Snapshot } from "./github";
+import { serial } from "./lock";
+import { baseline, decodeCursor, digest, mergeCommand, mergeProblems, prTarget, readyCommand, reviewerCommand, step, type Cursor } from "./pulse";
+import { agentMessage, directSessionWrite, inboxCommand, INBOX_BLOCKED, routing } from "./routing";
+import { reviews } from "./reviews";
+
+// The pulse runs only in the plugin instance of this folder. OpenCode keeps one instance for
+// each folder, so this instance is the only poller and the only writer of cursors.
+const HOME = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pr-shepherd");
+const POLL_MS = 60_000;
+// The poller records the time of each pulse. Other folders load it again when the record is older.
+const STALE_MS = 3 * POLL_MS;
+const PULSE_SOURCE = "pr-shepherd";
+const LEAD = "pr-lead";
+const ADVISOR = "pr-advisor";
+const SUBAGENT_RULE = "You work for a PR lead. Return results to it. Never ask the user.";
+
+const PR_INPUT = {
+	type: "object",
+	properties: {
+		pr: { type: "string", description: "Pull request URL, number, or branch, as accepted by `gh pr view`" },
+	},
+	required: ["pr"],
+	additionalProperties: false,
+} as const;
+
+async function run(command: string, args: readonly string[], cwd: string, signal: AbortSignal): Promise<string> {
+	const { code, stdout, stderr } = await exec(command, args, cwd, signal);
+	if (code !== 0) throw new Error(stderr.trim() || `${command} exited with code ${code}`);
+	return stdout;
+}
+
+// Only a missing session ends tracking. A failed lookup is tried again on the next pulse.
+const missing = (error: unknown) => typeof error === "object" && error !== null && "_tag" in error && error._tag === "Session.NotFoundError";
+
+async function view(pr: string, cwd: string, signal: AbortSignal): Promise<PullRequest> {
+	return parsePullRequest(await run("gh", ["pr", "view", pr, "--json", "url,title"], cwd, signal));
+}
+
+// Plugin console output does not reach the service log, so errors also go to a small file.
+function report(message: string, error: unknown) {
+	const file = join(HOME, "errors.log");
+	const text = `${new Date().toISOString()} ${message}: ${error instanceof Error ? error.message : String(error)}\n`;
+	try {
+		if ((statSync(file, { throwIfNoEntry: false })?.size ?? 0) > 1_000_000) writeFileSync(file, "");
+		appendFileSync(file, text);
+	} catch {}
+	console.error(`[pr-shepherd] ${message}`, error);
+}
+
+function same(a: string, b: string): boolean {
+	try {
+		return realpathSync(a) === realpathSync(b);
+	} catch {
+		return false;
+	}
+}
+
+export default Plugin.define({
+	id: "pr-shepherd",
+	async setup(ctx) {
+		// The `owner` option names the person the agents work for. Without it, prompts say "the user".
+		const owner = typeof ctx.options.owner === "string" && ctx.options.owner.trim() ? ctx.options.owner.trim() : undefined;
+		const user = owner ?? "the user";
+		const users = owner ? `${owner}'s` : "the user's";
+		mkdirSync(HOME, { recursive: true });
+		try {
+			pin(HOME);
+		} catch (error) {
+			report("could not keep the poller's folder loaded", error);
+		}
+		const coordinator = same(ctx.location.directory, HOME);
+		const controller = new AbortController();
+		async function storedEntries(prefix = TRACKED): Promise<Tracked[]> {
+			const entries: Tracked[] = [];
+			let after: string | undefined;
+			do {
+				const page = await ctx.storage.scan({ prefix, after, limit: 100 });
+				for (const item of page.entries) {
+					const entry = decodeTracked(item.value);
+					if (entry) entries.push(entry);
+				}
+				after = page.next;
+			} while (after);
+			return entries;
+		}
+		const tracked = () => storedEntries();
+		const watching = async () => [...await tracked(), ...await storedEntries("closed/")];
+
+		async function forget(pr: PullRequest, keepRoute = false) {
+			const entry = (await watching()).find((entry) => key(entry.pr) === key(pr));
+			// Terminal PRs still need a parent route for post-merge checks and cleanup blockers.
+			if (entry && keepRoute) await ctx.storage.set(`route/${entry.sessionID}`, entry);
+			await ctx.storage.remove(`${TRACKED}${key(pr)}`);
+			await ctx.storage.remove(`closed/${key(pr)}`);
+			await ctx.storage.remove(`cursor/${key(pr)}`);
+			await ctx.storage.remove(`monitor/${key(pr)}`);
+			await ctx.storage.remove(`waiting/${key(pr)}`);
+			await ctx.storage.remove(`native-flow/${key(pr)}`);
+		}
+
+		// Subagents of a PR session act for that PR too.
+		async function root(sessionID: string): Promise<string> {
+			return (await routing([], (sessionID) => ctx.session.get({ sessionID })).root(sessionID)).id;
+		}
+
+		async function trackedFor(sessionID: string): Promise<Tracked | undefined> {
+			const id = await root(sessionID);
+			return (await watching()).find((entry) => entry.sessionID === id);
+		}
+		async function ownedFor(sessionID: string): Promise<Tracked | undefined> {
+			return await trackedFor(sessionID) ?? decodeTracked(await ctx.storage.get(`route/${await root(sessionID)}`));
+		}
+
+		const panel = await reviews(ctx, ownedFor);
+
+		async function routes() {
+			const active = await tracked();
+			const completed = (await storedEntries("route/")).filter((entry) => !active.some((other) => other.sessionID === entry.sessionID));
+			return routing([...active, ...completed], (sessionID) => ctx.session.get({ sessionID }));
+		}
+
+		async function sendAgent(from: string, to: string, text: string) {
+			const { sender, campaignID } = await (await routes()).assertRoute(from, to);
+			await ctx.session.synthetic({
+				sessionID: to,
+				...agentMessage(sender, campaignID, text, user),
+				delivery: "queue",
+				resume: true,
+			});
+		}
+
+		// Load the poller if it has not run recently, for example after OpenCode restarts.
+		// Folders check and record the attempt in turn, so one folder tries and the others wait.
+		async function ensurePoller(signal: AbortSignal) {
+			const claimed = await serial("pr-shepherd:wake", async () => {
+				const now = Date.now();
+				const pulse = await ctx.storage.get("pulse");
+				if (typeof pulse === "number" && now - pulse < STALE_MS) return false;
+				const tried = await ctx.storage.get("wake");
+				if (typeof tried === "number" && now - tried < STALE_MS) return false;
+				await ctx.storage.set("wake", now);
+				return true;
+			});
+			if (claimed) await wake(HOME, signal);
+		}
+
+		async function attach(sessionID: string, pr: PullRequest, cwd: string, signal: AbortSignal, origin: string | null) {
+			const entries = await watching();
+			const other = entries.find((entry) => entry.sessionID === sessionID && key(entry.pr) !== key(pr));
+			if (other) throw new Error(`This session already tracks ${label(other.pr)}. Untrack it first: one PR per session.`);
+			const previous = entries.find((entry) => key(entry.pr) === key(pr));
+			if (!previous) {
+				const [snapshot] = await snapshots([pr], cwd, signal);
+				if (!snapshot) throw new Error(`GitHub returned no data for ${label(pr)}`);
+				await ctx.storage.set(`cursor/${key(pr)}`, baseline(snapshot));
+			}
+			await ctx.storage.set(`${TRACKED}${key(pr)}`, {
+				pr,
+				sessionID,
+				origin: origin ?? previous?.origin ?? null,
+				trackedAt: previous?.trackedAt ?? new Date().toISOString(),
+			});
+			await ctx.storage.remove(`closed/${key(pr)}`);
+			// The PR is tracked now. A poller that cannot start must not undo the takeover.
+			if (!coordinator) await ensurePoller(signal).catch((error) => report("could not wake the poller", error));
+		}
+
+		// A PR opened or tracked by another agent gets its own new pr-lead session. Switching the
+		// agent of the existing session would break: Anthropic rejects old thinking blocks once
+		// the system prompt and tools change.
+		async function handoff(fromSessionID: string, pr: PullRequest, cwd: string, signal: AbortSignal): Promise<string> {
+			const from = await ctx.session.get({ sessionID: fromSessionID });
+			// `gh pr create` for a branch that has a PR prints the existing PR's URL.
+			const owner = (await watching()).find((entry) => key(entry.pr) === key(pr));
+			if (owner && owner.sessionID !== from.id) {
+				await (await routes()).assertRoute(from.id, owner.sessionID);
+				const alive = await ctx.session.get({ sessionID: owner.sessionID }).then(
+					() => true,
+					() => false,
+				);
+				if (alive) return owner.sessionID;
+			}
+			if (from.agent === LEAD) {
+				await attach(from.id, pr, cwd, signal, null);
+				return from.id;
+			}
+			const context = await ctx.session
+				.generate({
+					sessionID: from.id,
+					prompt:
+						`Summarize this conversation for a teammate who now takes over the pull request it produced: the goal, what changed, decisions and their reasons, open concerns, and anything ${user} asked for. Plain words, at most 15 lines. Reply with the summary only.`,
+				})
+				.then(
+					(result) => result.text.trim(),
+					(error) => {
+						report(`summary of ${from.id} failed`, error);
+						return "";
+					},
+				);
+			const lead = await ctx.session.create({
+				title: `PR ${label(pr)}: ${pr.title}`,
+				agent: LEAD,
+				location: { directory: cwd },
+			});
+			// Create has no archive field in OpenCode V2. Archive before tracking or waking the lead.
+			// Use the authenticated API command until the installed plugin SDK exposes this field.
+			try {
+				await run("opencode", ["api", "patch", `/api/session/${lead.id}`, "--data", JSON.stringify({ archived: true })], HOME, signal);
+			} catch (error) {
+				throw new Error(`Could not archive new PR lead ${lead.id}; no task was sent. ${error instanceof Error ? error.message : String(error)}`);
+			}
+			await attach(lead.id, pr, cwd, signal, from.id);
+			await sendAgent(from.id, lead.id, `You now own ${label(pr)} (${pr.url}). Follow "Taking over a PR".\n\nSummary from the parent:\n${context || "(none; read the PR description and commits)"}`);
+			return lead.id;
+		}
+
+		await ctx.tool.transform((editor) => {
+			editor.namespace({
+				name: "shepherd",
+				description: "Track the pull request that the PR shepherd watches and wakes this session for",
+			});
+			editor.add({
+				name: "track",
+				description: "Hand a pull request to its own PR lead session. An existing lead keeps ownership.",
+				input: PR_INPUT,
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					const session = await ctx.session.get({ sessionID: context.sessionID });
+					const pr = await view(prArgument(input), session.location.directory, context.signal);
+					const lead = await handoff(await root(context.sessionID), pr, session.location.directory, context.signal);
+					return {
+						content:
+							lead === context.sessionID
+								? `Tracking ${label(pr)} in this session: ${pr.url}`
+								: `PR lead session ${lead} owns ${label(pr)}. Tell ${user}. Do not work on the PR here unless ${user} asks.`,
+					};
+				},
+			});
+			editor.add({
+				name: "untrack",
+				description: "Stop watching a pull request. The shepherd stops by itself after a merge.",
+				input: PR_INPUT,
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					const session = await ctx.session.get({ sessionID: context.sessionID });
+					const pr = await view(prArgument(input), session.location.directory, context.signal);
+					const owner = (await watching()).find((entry) => key(entry.pr) === key(pr));
+					if (owner) await (await routes()).assertRoute(context.sessionID, owner.sessionID);
+					await forget(pr);
+					return { content: `Stopped tracking ${label(pr)}` };
+				},
+			});
+			editor.add({
+				name: "tell_origin",
+				description: "PR lead only: send the parent a question, decision, blocker, or outcome. Never a status or no-change note.",
+				input: {
+					type: "object",
+					properties: { text: { type: "string", description: "The message, led by the decision or new fact" } },
+					required: ["text"],
+					additionalProperties: false,
+				},
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					const text = typeof input === "object" && input !== null && "text" in input ? input.text : undefined;
+					if (typeof text !== "string" || text.trim() === "") throw new Error("text must be a non-empty string");
+					const entry = await ownedFor(context.sessionID);
+					if (!entry) throw new Error("This session tracks no PR.");
+					if (!entry.origin) throw new Error(`${label(entry.pr)} has no originating session to tell.`);
+					const title = entry.pr.title.trim().replace(/[\\[\]]/g, "\\$&") || label(entry.pr);
+					const sent = await tellOrigin(entry, `PR lead update for [${title}](${entry.pr.url}):\n\n${text.trim()}`, context.sessionID);
+					if (!sent) throw new Error(`Could not reach session ${entry.origin}; see the shepherd error log.`);
+					return { content: `Sent to session ${entry.origin}.` };
+				},
+			});
+			editor.add({
+				name: "send",
+				description: `Send an agent message to an origin or PR lead in this campaign. It is labeled as not ${users} approval.`,
+				input: {
+					type: "object",
+					properties: { sessionID: { type: "string" }, text: { type: "string" } },
+					required: ["sessionID", "text"], additionalProperties: false,
+				},
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					if (typeof input !== "object" || input === null) throw new Error("Expected sessionID and text");
+					const call: { sessionID?: unknown; text?: unknown } = input;
+					if (typeof call.sessionID !== "string" || !call.sessionID.trim()) throw new Error("sessionID must be a non-empty string");
+					if (typeof call.text !== "string" || !call.text.trim()) throw new Error("text must be a non-empty string");
+					await sendAgent(context.sessionID, call.sessionID.trim(), call.text.trim());
+					return { content: `Sent to ${call.sessionID.trim()}.` };
+				},
+			});
+			editor.add({
+				name: "request_next_steps",
+				description: `Only when ${user} asks: send a fixed next-step reminder to a tracked PR lead, in any campaign. The lead reports to its own parent only if something changed.`,
+				input: { type: "object", properties: { sessionID: { type: "string", description: "Tracked PR lead session ID from shepherd.status" } }, required: ["sessionID"], additionalProperties: false },
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					if (typeof input !== "object" || input === null || !("sessionID" in input) || typeof input.sessionID !== "string" || !input.sessionID.trim()) throw new Error("sessionID must be a non-empty string");
+					if (Object.keys(input).some((key) => key !== "sessionID")) throw new Error("Only sessionID is accepted; this tool sends a fixed reminder.");
+					const sessionID = input.sessionID.trim();
+					const entry = (await tracked()).find((entry) => entry.sessionID === sessionID);
+					if (!entry) throw new Error("The target must be a tracked PR lead.");
+					const sender = await ctx.session.get({ sessionID: context.sessionID });
+					if (sender.parentID || sender.agent === LEAD || context.agent === LEAD) throw new Error(`Only a top-level non-lead session can request next steps when ${user} asks.`);
+					const recipient = await ctx.session.get({ sessionID });
+					if (recipient.parentID || recipient.agent !== LEAD) throw new Error("The target must be a top-level PR lead.");
+					await ctx.permission.assert({ sessionID: context.sessionID, agent: context.agent, action: "shepherd.request_next_steps", resources: [entry.pr.url], source: { type: "tool", messageID: context.messageID, id: context.id } });
+					if (!statSync(recipient.location.directory, { throwIfNoEntry: false })?.isDirectory()) {
+						throw new Error(`PR lead ${sessionID}'s working directory is missing: ${recipient.location.directory}. Its own parent must restore or move the session before a reminder can run. No reminder was sent.`);
+					}
+					await ctx.session.synthetic({
+						id: `msg_shepherd_next_${context.messageID}_${sessionID}`,
+						sessionID, delivery: "queue", resume: true,
+						text: `PR shepherd next-step request from ${sender.title ?? "Untitled session"} (${sender.id}) for ${label(entry.pr)} (${entry.pr.url}). Check the PR. Tell your own parent only about a new decision or material change. Not approval.`,
+						metadata: { source: "pr-shepherd-next-steps", senderSessionID: sender.id, senderMessageID: context.messageID, authority: "agent" },
+					});
+					return { content: `Reminder queued for ${label(entry.pr)}. This is not a reply: the lead stays quiet if nothing changed. Check parent messages before you claim a follow-up.` };
+				},
+			});
+			editor.add({
+				name: "status",
+				description: `List tracked PRs in this campaign. Set all:true only when ${user} asks for every campaign.`,
+				input: { type: "object", properties: { all: { type: "boolean", description: "List every campaign (inventory only)" } }, additionalProperties: false },
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					const all = typeof input === "object" && input !== null && "all" in input && input.all === true;
+					const route = await routes();
+					const active = new Set((await tracked()).map((entry) => entry.sessionID));
+					const entries = await Promise.all(
+						(await route.visible(context.sessionID, all)).filter((entry) => active.has(entry.sessionID)).map(async (entry) => {
+							const origin = await ctx.session.get({ sessionID: entry.origin ?? entry.sessionID }).catch(() => undefined);
+							return { ...entry, originTitle: origin?.title, panel: await panel.summary(entry) };
+						}),
+					);
+					const heading = all ? "All campaigns (inventory only)." : "This campaign.";
+					return { content: `${heading}\n\n${describe(entries)}\n\n${entries.map((entry) => `${label(entry.pr)}: ${entry.panel}`).join("\n")}` };
+				},
+			});
+		});
+
+		await ctx.tool.hook("execute.after", async (event) => {
+			if (event.status !== "completed" || event.tool !== "shell") return;
+			const command = typeof event.input === "object" && event.input !== null && "command" in event.input ? event.input.command : undefined;
+			if (typeof command !== "string") return;
+			const content = event.result.content ?? [];
+			const output =
+				typeof content === "string"
+					? content
+					: content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+			const url = createdPullRequest(command, output);
+			if (!url) return;
+			try {
+				const sessionID = await root(event.sessionID);
+				if (await trackedFor(sessionID)) return;
+				const session = await ctx.session.get({ sessionID });
+				const signal = AbortSignal.timeout(60_000);
+				const pr = await view(url, session.location.directory, signal);
+				const lead = await handoff(sessionID, pr, session.location.directory, signal);
+				if (lead === sessionID) return;
+				const note = `PR shepherd: new PR lead session ${lead} owns ${label(pr)}. Tell ${user}. Do not work on the PR here unless ${user} asks.`;
+				event.result = {
+					...event.result,
+					content: typeof content === "string" ? `${content}\n\n${note}` : [...content, { type: "text", text: note }],
+				};
+			} catch (error) {
+				report(`could not take over ${url}`, error);
+			}
+		});
+
+		// Confirm our own writes in GitHub. Never infer ownership from the GitHub account:
+		// The user and the lead use the same login.
+		await ctx.tool.hook("execute.after", async (event) => {
+			if (event.tool !== "shell" || event.status !== "completed" || event.result.metadata?.exit !== 0) return;
+			const command = typeof event.input === "object" && event.input !== null && "command" in event.input ? event.input.command : undefined;
+			if (typeof command !== "string") return;
+			const parts = segments(command).map(words);
+			const pushes = parts.some((part) => part[0] === "git" && part[1] === "push");
+			const changes = parts.filter((part) => part[0] === "gh" && part[1] === "pr" && ["ready", "convert", "merge"].includes(part[2]));
+			const resolutions = parts.filter((part) => part[0] === "gh" && part[1] === "api")
+				.flatMap((part) => [...part.join(" ").matchAll(/\bresolveReviewThread\s*\(\s*input\s*:\s*\{\s*threadId\s*:\s*"([^"]+)"/g)].map((match) => match[1]));
+			if (!pushes && changes.length === 0 && resolutions.length === 0) return;
+			const entry = await trackedFor(event.sessionID);
+			if (!entry) return;
+			try {
+				await serial("pr-shepherd:observations", async () => {
+					const session = await ctx.session.get({ sessionID: event.sessionID });
+					const signal = AbortSignal.timeout(60_000);
+					const [snapshot] = await snapshots([entry.pr], HOME, signal);
+					if (!snapshot) return;
+					const cursor = decodeCursor(await ctx.storage.get(`cursor/${key(entry.pr)}`));
+					if (!cursor) return;
+					const expected = { ...cursor.expected };
+					if (pushes) {
+						const local = (await run("git", ["rev-parse", "HEAD"], session.location.directory, signal)).trim();
+						if (local === snapshot.headOid) expected.headOid = local;
+					}
+					for (const part of changes) {
+						const target = part[3];
+						const at = part.findIndex((word) => word === "-R" || word === "--repo");
+						const repo = at !== -1 ? part[at + 1] : part.find((word) => word.startsWith("--repo="))?.slice("--repo=".length);
+						if (repo && repo.toLowerCase() !== `${entry.pr.owner}/${entry.pr.repo}`.toLowerCase()) continue;
+						if (target !== entry.pr.url && target !== String(entry.pr.number)) continue;
+						if (part[2] === "ready" && snapshot.isDraft === false) expected.isDraft = false;
+						if (part[2] === "convert" && part.includes("--draft") && snapshot.isDraft) expected.isDraft = true;
+						if (part[2] === "merge" && part.includes("--disable-auto") && snapshot.autoMerge === false) expected.autoMerge = false;
+					}
+					if (resolutions.length > 0) expected.resolvedThreads = [
+						...(expected.resolvedThreads ?? []),
+						...resolutions.filter((id) => snapshot.threads.some((thread) => thread.id === id && thread.resolved)),
+					];
+					const own = new Set([
+						...(expected.headOid ? [`PR head changed to ${expected.headOid.slice(0, 7)}`] : []),
+						...(expected.isDraft !== undefined ? [expected.isDraft ? "PR changed to draft" : "PR marked ready for review"] : []),
+						...(expected.autoMerge === false ? ["auto-merge disabled"] : []),
+					]);
+					await ctx.storage.set(`cursor/${key(entry.pr)}`, {
+						...cursor, expected,
+						pending: cursor.pending.filter((item) => !own.has(item.text) && !(item.threadIds?.length && item.threadIds.every((id) => expected.resolvedThreads?.includes(id)))),
+					});
+				});
+			} catch (error) { report("could not confirm the lead's GitHub action", error); }
+		});
+
+		// Reject calls from older tool snapshots too, including nested Code Mode calls.
+		await ctx.tool.hook("execute.before", async (event) => {
+			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"].includes(event.tool)) throw new ToolError({ message: "Advisors report only to their PR lead with shepherd.review_submit." });
+			if (event.tool === "shepherd_ask" || (event.tool === "question" && (event.agent === LEAD || event.agent === ADVISOR || await ownedFor(event.sessionID)))) throw new ToolError({ message: "Do not ask the user. Send the question to the parent with shepherd.tell_origin." });
+			const command = event.tool === "shell" && typeof event.input === "object" && event.input !== null && "command" in event.input ? event.input.command : undefined;
+			if (event.tool !== INBOX_TOOL && !(typeof command === "string" && inboxCommand(command))) return;
+			throw new ToolError({ message: INBOX_BLOCKED });
+		});
+
+		// pr-lead.md and pr-advisor.md hold the rules. Only the lead's own subagents need a line here.
+		async function channelContext(event: SessionContext) {
+			delete event.tools[INBOX_TOOL];
+			if (owner && (event.agent === LEAD || event.agent === ADVISOR)) event.system.push({ type: "text", text: `The user is ${owner}.` });
+			if (event.agent === ADVISOR) {
+				delete event.tools.question;
+				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"]) delete event.tools[name];
+			}
+			const owned = await ownedFor(event.sessionID);
+			if (event.agent !== LEAD && !owned) return;
+			delete event.tools.question;
+			delete event.tools.shepherd_ask;
+			if (owned && owned.sessionID !== event.sessionID && event.agent !== ADVISOR) event.system.push({ type: "text", text: SUBAGENT_RULE });
+		}
+		await ctx.session.hook("context", channelContext);
+		await ctx.session.hook("generate", channelContext);
+
+		await ctx.permission.hook("evaluate", async (event) => {
+			if (event.effect === "ask" && (event.agent === LEAD || await ownedFor(event.sessionID))) {
+				event.effect = "deny";
+				event.message = "PR leads do not ask the user. Send this blocker to the parent with shepherd.tell_origin; do not bypass it.";
+				return;
+			}
+			if (event.action !== "shell" || event.effect === "deny") return;
+			if (event.resources.some(inboxCommand)) {
+				event.effect = "deny";
+				event.message = INBOX_BLOCKED;
+				return;
+			}
+			if (event.resources.some(directSessionWrite)) {
+				event.effect = "deny";
+				event.message = "PR shepherd routing guard: use shepherd.send or shepherd.tell_origin, not session API writes.";
+				return;
+			}
+			const commands = event.resources.flatMap(segments);
+			const ready = commands.flatMap((command) => {
+				const request = readyCommand(command);
+				return request ? [request] : [];
+			});
+			for (const request of ready) {
+				if (request.type === "api") {
+					event.effect = "deny";
+					event.message = "PR shepherd advisor panel guard: mark ready with `gh pr ready <PR URL>`, not through the API.";
+					return;
+				}
+				try {
+					const session = await ctx.session.get({ sessionID: event.sessionID });
+					const signal = AbortSignal.timeout(30_000);
+					const target = prTarget(request.pr, request.repo) ?? request.pr;
+					const args = ["pr", "view", ...(target ? [target] : []), ...(request.repo ? ["--repo", request.repo] : []), "--json", "url,title"];
+					const pr = parsePullRequest(await run("gh", args, session.location.directory, signal));
+					const entry = (await watching()).find((entry) => key(entry.pr) === key(pr));
+					if (!entry) continue;
+					const problems = await panel.problems(entry, session.location.directory, signal);
+					if (problems.length) {
+						event.effect = "deny";
+						event.message = `PR shepherd advisor panel guard: ${problems.join("; ")}. Finish the advisor panel first.`;
+						return;
+					}
+				} catch (error) {
+					event.effect = "deny";
+					event.message = `PR shepherd advisor panel guard: could not verify readiness: ${error instanceof Error ? error.message : String(error)}`;
+					return;
+				}
+			}
+			const requests = commands.flatMap((resource) => {
+				const request = reviewerCommand(resource);
+				return request ? [request] : [];
+			});
+			const block = (reason: string) => {
+				event.effect = "deny";
+				event.message = `PR shepherd reviewer guard: ${reason}`;
+			};
+			for (const request of requests) {
+				if (request.type === "draft-create") {
+					return block("open the draft PR without reviewers. Request them only after you mark the PR ready with `gh pr ready <PR URL>`.");
+				}
+				if (request.type === "api") return block("request reviewers with `gh pr edit <PR URL> --add-reviewer <login>`, not through the API.");
+				try {
+					const session = await ctx.session.get({ sessionID: event.sessionID });
+					const target = prTarget(request.pr, request.repo) ?? request.pr ?? "";
+					const signal = AbortSignal.timeout(30_000);
+					const args = ["pr", "view", ...(target ? [target] : []), "--json", "url,isDraft"];
+					const view: { url?: unknown; isDraft?: unknown } = JSON.parse(await run("gh", args, session.location.directory, signal));
+					if (view.isDraft === true) {
+						return block(`${String(view.url)} is a draft. Mark it ready first with \`gh pr ready ${String(view.url)}\`, then request reviewers.`);
+					}
+					const entry = (await watching()).find((entry) => entry.pr.url === view.url);
+					if (entry) {
+						const problems = await panel.problems(entry, session.location.directory, signal);
+						if (problems.length) return block(`advisor panel incomplete: ${problems.join("; ")}. Finish the advisor panel first.`);
+					}
+				} catch (error) {
+					return block(`could not check whether the PR is a draft, so the request is blocked: ${error instanceof Error ? error.message : String(error)}`);
+				}
+			}
+			const merges = commands.flatMap((resource) => {
+				const merge = mergeCommand(resource);
+				return merge ? [merge] : [];
+			});
+			if (merges.length === 0) return;
+			const deny = (reason: string) => {
+				event.effect = "deny";
+				event.message = `PR shepherd merge guard: ${reason}`;
+			};
+			try {
+				const callerTracked = await trackedFor(event.sessionID);
+				for (const merge of merges) {
+					if (merge.type === "other-merge") {
+						if (callerTracked) return deny("merge with `gh pr merge <PR URL>`, not through the API.");
+						continue;
+					}
+					const target = prTarget(merge.pr, merge.repo);
+					if (!target) {
+						if (callerTracked) return deny("pass the full PR URL, for example `gh pr merge https://github.com/o/r/pull/1 --squash`.");
+						continue;
+					}
+					const session = await ctx.session.get({ sessionID: event.sessionID });
+					const signal = AbortSignal.timeout(30_000);
+					const pr = await view(target, session.location.directory, signal);
+					const entry = (await watching()).find((entry) => key(entry.pr) === key(pr));
+					if (!entry && !callerTracked) continue;
+					const [snapshot] = await snapshots([pr], session.location.directory, signal);
+					if (entry) {
+						const problems = await panel.problems(entry, session.location.directory, signal, snapshot?.headOid);
+						if (problems.length) return deny(`advisor panel incomplete: ${problems.join("; ")}. Finish the advisor panel first.`);
+					}
+					const problems = snapshot ? mergeProblems(snapshot, merge.auto) : ["GitHub returned no data for this PR"];
+					if (entry && snapshot && merge.head !== snapshot.headOid) problems.push(`advisor panel requires --match-head-commit ${snapshot.headOid} so GitHub cannot merge an unreviewed head`);
+					if (problems.length > 0) return deny(`${label(pr)} is not ready: ${problems.join("; ")}.`);
+				}
+			} catch (error) {
+				deny(`could not check the PR, so the merge is blocked: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		});
+
+		// Parent contact is explicit. GitHub polling never calls this helper.
+		async function tellOrigin(entry: Tracked, text: string, senderSessionID = entry.sessionID): Promise<boolean> {
+			if (!entry.origin || entry.origin === entry.sessionID) return false;
+			try {
+				await sendAgent(senderSessionID, entry.origin, text);
+				return true;
+			} catch (error) {
+				report(`could not tell origin ${entry.origin} about ${label(entry.pr)}`, error);
+				return false;
+			}
+		}
+
+		const gone = (sessionID: string) => ctx.session.get({ sessionID }).then(() => false, missing);
+		let activity: Promise<{ [sessionID: string]: { type: string } }> | undefined;
+		function activeSessions() {
+			// This installed plugin SDK does not expose session.active. Use the authenticated API.
+			return activity ??= run("opencode", ["api", "get", "/api/session/active"], HOME, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]))
+				.then((output) => {
+					const result: { data?: { [sessionID: string]: { type: string } } } = JSON.parse(output);
+					if (!result.data) throw new Error("OpenCode returned no session activity data");
+					return result.data;
+				});
+		}
+
+		async function poll(entries: readonly Tracked[]) {
+			if (entries.length === 0) return;
+			activity = undefined;
+			let results: (Snapshot | undefined)[];
+			try {
+				results = await snapshots(entries.map((entry) => entry.pr), HOME, controller.signal);
+			} catch (error) {
+				if (controller.signal.aborted) return;
+				report("GitHub polling failed", error);
+				results = entries.map(() => undefined);
+			}
+			for (const [index, entry] of entries.entries()) {
+				const snapshot = results[index];
+				try {
+					if (snapshot) {
+						await ctx.storage.remove(`monitor/${key(entry.pr)}`);
+						await pulse(entry, snapshot);
+						if (snapshot.state === "OPEN" && snapshot.baseOid) {
+							await panel.recover(entry, { head: snapshot.headOid, base: snapshot.baseOid }, activeSessions, controller.signal);
+						}
+					} else await monitoringFailure(entry);
+				} catch (error) {
+					report(`${label(entry.pr)} failed`, error);
+				}
+			}
+		}
+
+		async function monitoringFailure(entry: Tracked) {
+			const name = `monitor/${key(entry.pr)}`;
+			const value = await ctx.storage.get(name);
+			const failures = typeof value === "number" ? value + 1 : 1;
+			const cursor = decodeCursor(await ctx.storage.get(`cursor/${key(entry.pr)}`));
+			if (failures === 3 && cursor) {
+				const item = { text: "GitHub monitoring failed for three consecutive polls. Check GitHub access and the shepherd error log; PR state is unknown.", url: null };
+				if (!cursor.pending.some((old) => old.text === item.text)) cursor.pending.push(item);
+				await ctx.storage.set(`cursor/${key(entry.pr)}`, cursor);
+			}
+			await ctx.storage.set(name, failures);
+			if (cursor) await deliver(entry, cursor);
+		}
+
+		async function deliver(entry: Tracked, cursor: Cursor): Promise<Cursor> {
+			const prKey = key(entry.pr);
+			let next = cursor;
+			await ctx.storage.set(`cursor/${prKey}`, next);
+			if ((next.pending.length > 0 || next.delivery) && (await activeSessions())[entry.sessionID]) return next;
+			if (!next.delivery && next.pending.length > 0) {
+				next = { ...next, pending: [], delivery: { id: `msg_shepherd_${randomUUID().replaceAll("-", "")}`, text: digest(label(entry.pr), entry.pr.url, next.pending) } };
+				await ctx.storage.set(`cursor/${prKey}`, next);
+			}
+			if (next.delivery) {
+				await ctx.session.synthetic({
+					id: next.delivery.id,
+					sessionID: entry.sessionID,
+					text: next.delivery.text,
+					delivery: "queue",
+					metadata: { source: PULSE_SOURCE, authority: "observation" },
+					resume: true,
+				});
+				const { delivery, ...saved } = next;
+				next = saved;
+				await ctx.storage.set(`cursor/${prKey}`, next);
+			}
+			return next;
+		}
+
+		async function pulse(entry: Tracked, snapshot: Snapshot) {
+			const prKey = key(entry.pr);
+			const cursor = decodeCursor(await ctx.storage.get(`cursor/${prKey}`));
+			if (!cursor) {
+				await ctx.storage.set(`cursor/${prKey}`, baseline(snapshot));
+				return;
+			}
+			const result = step(cursor, snapshot, Date.now());
+			const next = await deliver(entry, { ...result.cursor, pending: result.deliver });
+			if (snapshot.state === "OPEN") {
+				if (await ctx.storage.get(`closed/${prKey}`)) {
+					await ctx.storage.set(`${TRACKED}${prKey}`, entry);
+					await ctx.storage.remove(`closed/${prKey}`);
+				}
+			} else if (next.pending.length === 0 && !next.delivery) {
+				// Only the lead hears GitHub observations. It reports one completion after cleanup.
+				if (snapshot.state === "MERGED") return forget(entry.pr, true);
+				await ctx.storage.set(`route/${entry.sessionID}`, entry);
+				await ctx.storage.set(`closed/${prKey}`, entry);
+				await ctx.storage.remove(`${TRACKED}${prKey}`);
+			}
+		}
+
+		// One pulse of the poller. The poller needs nothing else to run, so a failed step for one
+		// PR cannot stop GitHub polling for the others.
+		async function coordinate() {
+			await ctx.storage.set("pulse", Date.now());
+			const live: Tracked[] = [];
+			for (const entry of await watching()) {
+				try {
+					if (await gone(entry.sessionID)) {
+						await forget(entry.pr);
+						continue;
+					}
+				} catch (error) {
+					report(`could not stop tracking ${label(entry.pr)}`, error);
+					continue;
+				}
+				live.push(entry);
+			}
+			await serial("pr-shepherd:observations", () => poll(live));
+			await ctx.storage.set("last-poll", Date.now());
+		}
+
+		let running = false;
+		async function tick() {
+			if (running) return;
+			running = true;
+			try {
+				if (coordinator) await coordinate();
+				else if ((await watching()).length > 0) await ensurePoller(controller.signal);
+			} catch (error) {
+				if (!controller.signal.aborted) report(coordinator ? "pulse failed" : "could not wake the poller", error);
+			} finally {
+				running = false;
+			}
+		}
+
+		const timer = setInterval(() => void tick(), POLL_MS);
+		void tick();
+		return () => {
+			clearInterval(timer);
+			controller.abort();
+		};
+	},
+});

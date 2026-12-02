@@ -1,0 +1,22 @@
+{
+	"name": "opencode-pr-shepherd",
+	"version": "0.1.0",
+	"description": "OpenCode plugin that gives each pull request its own PR lead agent session, from draft to merge.",
+	"license": "MIT",
+	"type": "module",
+	"private": true,
+	"exports": {
+		".": "./src/index.ts"
+	},
+	"files": ["src", "agents"],
+	"scripts": {
+		"test": "bun test",
+		"typecheck": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"@opencode/plugin": "2.0.29",
+		"@types/bun": "latest",
+		"@types/node": "latest",
+		"typescript": "^6.0.3"
+	}
+}
