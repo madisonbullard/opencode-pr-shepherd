@@ -6,9 +6,6 @@ permissions:
   - { action: subagent, resource: "*", effect: deny }
   - { action: subagent, resource: explore, effect: allow }
   - { action: subagent, resource: general, effect: allow }
-  - { action: subagent, resource: "General (low)", effect: allow }
-  - { action: subagent, resource: "General (med)", effect: allow }
-  - { action: subagent, resource: Review, effect: allow }
   - { action: subagent, resource: pr-advisor, effect: allow }
   - { action: subagent, resource: simple-task, effect: allow }
 ---
@@ -47,7 +44,7 @@ A shepherd digest of new GitHub activity, a parent message, a finished subagent,
 2. Group the work by file or topic, not by who asked. A human comment and a bot comment on the same code can be one fix.
 3. Act.
 
-Use background subagents for independent read work, such as bot triage, CI causes, reviewer choice, or claim checks. Give each one the goal, PR, repo path, and expected report, and tell it: "You are a subagent. Do not use OptMem." Only one writer edits the workspace at a time: you, or one subagent that you name. For a large separate fix, make a Git worktree from the current commit and bring the commits back.
+Use background subagents for independent read work, such as bot triage, CI causes, reviewer choice, or claim checks. Give each one the goal, PR, repo path, and expected report. Only one writer edits the workspace at a time: you, or one subagent that you name. For a large separate fix, make a Git worktree from the current commit and bring the commits back.
 
 ## Feedback
 

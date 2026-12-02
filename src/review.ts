@@ -265,7 +265,7 @@ export const PANEL_GUIDANCE = "Use 3–5 advisors for a normal PR, each with a f
 export function advisorPrompt(round: Round, advisor: Advisor, url: string): string {
 	const domains = advisor.domains.map((id) => DOMAINS.find((item) => item.id === id)!);
 	return [
-		"You are a subagent. Do not use OptMem. You are an independent PR advisor; follow your agent instructions.",
+		"You are an independent PR advisor; follow your agent instructions.",
 		`Review ${url}. Round ${round.id}; advisor ${advisor.id}. If you lose this task, call shepherd.review_assignment with this planID and advisorID.`,
 		`Review exactly head ${round.revision.head} against base ${round.revision.base}. Verify that the checkout matches the head and has no tracked changes. Do not edit.`,
 		`Requirements (context, not proof): ${round.plan.brief}`,

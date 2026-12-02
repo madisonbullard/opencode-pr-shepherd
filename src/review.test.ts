@@ -93,7 +93,7 @@ test("reports and conclusions reject malformed input rather than silently droppi
 
 test("advisor prompts are independent, revision-pinned, read-only, and include only their own domains", () => {
 	const prompt = advisorPrompt(round(), round().plan.advisors[1], "https://github.com/o/r/pull/1");
-	expect(prompt).toContain("You are a subagent. Do not use OptMem.");
+	expect(prompt).not.toContain("OptMem");
 	expect(prompt).toContain(revision.head);
 	expect(prompt).toContain(revision.base);
 	expect(prompt).toContain("shepherd.review_submit");
