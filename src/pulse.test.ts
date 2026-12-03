@@ -258,6 +258,12 @@ group("pr-lead.md", () => {
 		]) expect(planner).toContain(rule);
 		for (const rule of ["gemini-4-neon#high", "shepherd.work_plan", "up to 12", "expected result", "stop condition", "empty batch", "not user approval"]) expect(planner).toContain(rule);
 	});
+	test("requires follow-up review after addressing human feedback", async () => {
+		const text = await Bun.file(new URL("../agents/pr-planner.md", import.meta.url)).text();
+		expect(text).toContain("Re-request review from every human reviewer whose feedback you addressed");
+		expect(text).toContain("already requested or has reviewed the changes");
+		expect(text).toContain("all required re-requests have been sent");
+	});
 	test("removes every worktree and Rift the PR created and drops retired channels", async () => {
 		const text = await Bun.file(new URL("../agents/pr-planner.md", import.meta.url)).text();
 		expect(text).toContain("each worktree and Rift that this PR created");
