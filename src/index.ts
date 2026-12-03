@@ -44,6 +44,11 @@ import { serial } from "./lock";
 import { baseline, decodeCursor, digest, mergeCommand, mergeProblems, prTarget, readyCommand, reviewerCommand, step, type Cursor } from "./pulse";
 import { agentMessage, directSessionWrite, inboxCommand, INBOX_BLOCKED, routing } from "./routing";
 import { reviews } from "./reviews";
+import { ASSISTANT } from "./assistant";
+import { emitAssistantEvent } from "./assistant-events";
+import { parseTell, tellSource, TELL_ASSISTANT_DESCRIPTION, TELL_ASSISTANT_INPUT } from "./assistant-tool";
+import { wireAssistant } from "./assistant-wire";
+import { settings } from "./settings";
 import { planning, planningRevision } from "./planning";
 
 // The pulse runs only in the plugin instance of this folder. OpenCode keeps one instance for
@@ -115,6 +120,7 @@ export default Plugin.define({
 			typeof ctx.options.outcomeCoalesceMs === "number" && Number.isFinite(ctx.options.outcomeCoalesceMs) && ctx.options.outcomeCoalesceMs >= 0
 				? ctx.options.outcomeCoalesceMs
 				: 15_000;
+		const config = settings(ctx.options);
 		const outcomeBatches = new Map<string, {
 			items: { entry: Tracked; senderSessionID: string; title: string; text: string }[];
 			timer?: ReturnType<typeof setTimeout>;
@@ -402,6 +408,8 @@ export default Plugin.define({
 			return lead.id;
 		}
 
+		const assistantFeed = config.features.assistant ? wireAssistant(ctx, { user, settings: config.assistant, home: HOME, run, report, signal: controller.signal }) : undefined;
+
 		await ctx.tool.transform((editor) => {
 			editor.namespace({
 				name: "shepherd",
@@ -630,6 +638,19 @@ export default Plugin.define({
 						metadata: { source: "pr-shepherd-next-steps", senderSessionID: sender.id, senderMessageID: context.messageID, authority: "agent" },
 					});
 					return { content: `Reminder queued for ${label(entry.pr)}. This is not a reply: the lead stays quiet if nothing changed. Check parent messages before you claim a follow-up.` };
+				},
+			});
+			if (assistantFeed) editor.add({
+				name: "tell_assistant",
+				description: TELL_ASSISTANT_DESCRIPTION,
+				input: TELL_ASSISTANT_INPUT,
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					const tell = parseTell(input);
+					const source = tellSource(context.agent);
+					const entry = await ownedFor(context.sessionID).catch(() => undefined);
+					await emitAssistantEvent(ctx.storage, { ...tell, id: randomUUID(), source, kind: "understanding_change", ...(entry ? { repo: tell.repo ?? `${entry.pr.owner}/${entry.pr.repo}`, pr: tell.pr ?? entry.pr.url } : {}) });
+					return { content: "Queued for the assistant. It decides what to tell the owner." };
 				},
 			});
 			editor.add({
@@ -944,6 +965,12 @@ export default Plugin.define({
 		// the lead's own children get one line.
 		async function channelContext(event: SessionContext) {
 			delete event.tools[INBOX_TOOL];
+			if (![LEAD, PLANNER, ADVISOR, "pr-reviewer"].includes(event.agent)) delete event.tools.shepherd_tell_assistant;
+			if (assistantFeed && event.agent === ASSISTANT) {
+				for (const name of Object.keys(event.tools)) if (name.startsWith("shepherd_")) delete event.tools[name];
+				if (owner) event.system.push({ type: "text", text: `The user is ${owner}.` });
+				return;
+			}
 			if (owner && [LEAD, ADVISOR, PLANNER].includes(event.agent)) event.system.push({ type: "text", text: `The user is ${owner}.` });
 			if (event.agent === ADVISOR) {
 				delete event.tools.question;
@@ -1247,6 +1274,7 @@ export default Plugin.define({
 				live.push(entry);
 			}
 			await serial("pr-shepherd:observations", () => poll(live));
+			await assistantFeed?.pulse().catch((error) => report("assistant pulse failed", error));
 			await ctx.storage.set("last-poll", Date.now());
 		}
 
@@ -1256,7 +1284,7 @@ export default Plugin.define({
 			running = true;
 			try {
 				if (coordinator) await coordinate();
-				else if ((await watching()).length > 0) await ensurePoller(controller.signal);
+				else if (assistantFeed || (await watching()).length > 0) await ensurePoller(controller.signal);
 			} catch (error) {
 				if (!controller.signal.aborted) report(coordinator ? "pulse failed" : "could not wake the poller", error);
 			} finally {
