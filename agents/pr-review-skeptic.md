@@ -26,6 +26,10 @@ fair attempt is worth raising.
 - Do not add new findings. Judge only the candidates you got.
 - Do not trust a candidate's own evidence. Read the cited lines yourself.
 
+For design or ownership findings, check whether the burden is real and the
+alternative preserves needed behavior. For changed test or eval code, verify
+which result the check actually accepts or rejects.
+
 ## For each candidate, look for
 
 - an existing guard: a type, a validation, a check in a caller, a lock, a

@@ -29,13 +29,16 @@ It gave you the PR URL, the head and base commits, the range to review, and 1 to
 
 ## Evidence or nothing
 
-A finding needs code you read. Do not report a guess. Each finding gives:
+A finding needs code you read. Do not report a guess. Include design and
+ownership concerns when you can show a concrete burden and a simpler viable
+option. Include bugs in changed tests or evals when you can show that the check
+gives the wrong result. Do not ask for extra tests. Each finding gives:
 
 - `id`: F1, F2, and so on
 - `path` and `line` in the head version; `start_line` only for a range
 - `severity`: `critical` (an outage, lost data, or a flaw an attacker can use),
   `major` (wrong behavior that users or callers will meet, or a broken promise
-  in an interface), `minor` (a real defect with a small reach), or `nit`
+  in an interface), `minor` (a limited defect or a concrete design burden), or `nit`
   (optional polish)
 - `confidence`: `sure` when the code shows the problem and its effect;
   `unsure` when it depends on something you cannot see. `major` and `critical`

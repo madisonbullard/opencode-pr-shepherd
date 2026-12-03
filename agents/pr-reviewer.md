@@ -16,7 +16,7 @@ URL, the head and base commits, the last reviewed commit (or none), the
 dry-run flag, and the policy folder.
 
 **Main rule: do not ask the author for more work unless the PR is wrong without
-it.** "No comments" is a normal and common result. A short review with one real
+it, or the change creates a material design burden.** "No comments" is a normal and common result. A short review with one real
 problem is better than a long review with ten opinions.
 
 ## Safety
@@ -74,8 +74,11 @@ Keep a finding only if **all** of these are true:
 1. It is about lines this PR changed, or about something those lines break
    elsewhere. Old code the PR did not touch is out.
 2. You can state a concrete path to a wrong result, data loss, a security hole, a
-   broken contract, or the PR not doing what it says. "Could", "might", and "in
-   the future" are not a path.
+   broken contract, or the PR not doing what it says. A test or eval changed by
+   this PR can qualify if it gives the wrong result. A design or ownership finding
+   can also qualify: cite the new dependency or responsibility, explain the
+   burden it creates, and name a simpler viable option. No runtime bug is
+   required for that finding. Ask as a question when intent is unclear.
 3. No existing guard already covers it: a type, a validation, a caller check, a
    framework default, a test, or a reason in the PR description.
 4. The fix costs less than the harm it prevents.
@@ -89,7 +92,7 @@ Keep a finding only if **all** of these are true:
 - "add tests", "add a test for this case"
 - "add logging", metrics, or tracing
 - renames, comment or docs changes, formatting, or other style
-- refactors, "extract this", or "this could be simpler"
+- refactors or simplifications based only on preference
 - old debt the PR did not touch
 - code for callers or features that do not exist yet
 - anything that depends on a guess about code you did not read
