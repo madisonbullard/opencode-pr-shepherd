@@ -21,7 +21,7 @@ const finding = (extra: object = {}) => ({ path: "src/a.ts", line: 2, severity: 
 
 type Handler = (command: string, args: readonly string[]) => string | undefined;
 
-function setup(options: { nodes?: object[]; settings?: object; handler?: Handler; busy?: boolean; gone?: Set<string>; reviewed?: string; noInterrupt?: boolean; denyPermission?: boolean } = {}) {
+function setup(options: { nodes?: object[]; settings?: object; handler?: Handler; busy?: boolean; gone?: Set<string>; reviewed?: string; noInterrupt?: boolean; denyPermission?: boolean; missingAgents?: string[] } = {}) {
 	const home = mkdtempSync(join(root, "home-"));
 	const stored = new Map<string, unknown>();
 	const calls: string[] = [];
@@ -59,7 +59,7 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 			async remove(name: string) { stored.delete(name); },
 			async scan({ prefix }: { prefix: string }) { return { entries: [...stored].filter(([name]) => name.startsWith(prefix)).map(([name, value]) => ({ key: name, value })) }; },
 		},
-		agent: { async get() { return { data: { model: { providerID: "p", id: "m" } } }; } },
+		agent: { async get({ agentID }: { agentID: string }) { if (options.missingAgents?.includes(agentID)) throw new Error(`Agent not found: ${agentID}`); return { data: { model: { providerID: "p", id: "m" } } }; } },
 		session: {
 			async get({ sessionID }: { sessionID: string }) {
 				const session = sessions.get(sessionID);
@@ -301,6 +301,52 @@ test("one review runs for each PR: a second start is refused, and the poller and
 	const race = setup({ nodes: [pr(1)] });
 	await Promise.allSettled([race.executeStart({ pr: url(1) }), race.flow.pulse()]);
 	expect(race.created).toHaveLength(1);
+});
+
+test("a dry run can review a merged or closed PR at its final head; the post tool writes the report without the open check", async () => {
+	for (const prState of ["MERGED", "CLOSED"]) {
+		const app = setup({ nodes: [], settings: { orgs: ["other"] } });
+		app.state.prState = prState;
+		app.state.head = sha("f");
+		const result = await app.executeStart({ pr: url(9), dryRun: true });
+		expect(result.content).toContain("Started review session ses_1");
+		expect(app.calls.some((call) => call.includes("refs/pull/9/head:refs/shepherd/pull/9"))).toBe(true);
+		expect(app.calls.some((call) => call.includes(`worktree add --detach`) && call.endsWith(sha("f")))).toBe(true);
+		app.state.busy = true;
+		app.calls.length = 0;
+		// The head moved on GitHub after the review began; a dry run still writes its report.
+		app.state.head = sha("e");
+		const posted = await app.execute(review([finding()]), "ses_1");
+		expect(posted.content).toContain("Dry run");
+		expect(app.calls.some((call) => call.startsWith("gh pr view"))).toBe(false);
+		expect(readFileSync(join(app.home, "review-requests", `acme-core-9-${sha("f")}.md`), "utf8")).toContain("Verdict: REQUEST_CHANGES");
+		expect(app.payloads).toHaveLength(0);
+	}
+});
+
+test("without an effective dry run, merged and closed PRs are refused, and the post tool keeps its open check", async () => {
+	const app = setup({ nodes: [] });
+	app.state.prState = "MERGED";
+	await expect(app.executeStart({ pr: url(9) })).rejects.toThrow("Only a dry run");
+	await expect(app.executeStart({ pr: url(9), dryRun: false })).rejects.toThrow("Only a dry run");
+	expect(app.created).toHaveLength(0);
+	const live = await started();
+	live.state.prState = "MERGED";
+	await expect(live.execute(review(), "ses_1")).rejects.toThrow("no longer open");
+});
+
+test("a missing agent file fails fast with the fix, starts nothing, and counts no failure", async () => {
+	const app = setup({ nodes: [pr(1)], missingAgents: ["pr-reviewer"] });
+	await expect(app.executeStart({ pr: url(1) })).rejects.toThrow(/Agent not found: pr-reviewer\. Link the file and restart OpenCode: ln -s .*agents\/pr-reviewer\.md ~\/\.config\/opencode\/agents\/pr-reviewer\.md/);
+	expect(app.calls.some((call) => call.includes("repo clone") || call.includes("worktree"))).toBe(false);
+	expect(app.created).toHaveLength(0);
+	expect(decodeState(app.stored.get(key(1)))?.failed).toBeUndefined();
+	await app.flow.pulse();
+	expect(app.errors).toHaveLength(1);
+	expect(app.errors[0]).toContain("Agent not found: pr-reviewer");
+	expect(decodeState(app.stored.get(key(1)))?.failed).toBeUndefined();
+	const stages = setup({ nodes: [], missingAgents: ["pr-review-writer", "pr-review-skeptic"] });
+	await expect(stages.executeStart({ pr: url(1) })).rejects.toThrow("pr-review-skeptic, pr-review-writer");
 });
 
 test("only the owner's normal top-level chat can start a review, for an open PR and with permission", async () => {

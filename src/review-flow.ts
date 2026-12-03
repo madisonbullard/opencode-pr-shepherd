@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
@@ -18,6 +19,11 @@ import type { ReviewSettings } from "./settings";
 type Editor = Parameters<Parameters<Plugin.Context["tool"]["transform"]>[0]>[0];
 export type Tool = Parameters<Editor["add"]>[0];
 type Rules = { review: string; voice: string };
+const AGENTS = fileURLToPath(new URL("../agents", import.meta.url));
+
+// The server loads agent files at start. A file added later is missing until OpenCode restarts.
+class MissingAgents extends Error {}
+
 type Task = { run: Run; rules: Rules };
 
 export type Deps = {
@@ -108,8 +114,15 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		await update(running.run, (state) => state && afterEnd(state, outcome));
 	}
 
+	async function requireAgents() {
+		const missing: string[] = [];
+		for (const agentID of REVIEW_AGENTS) await ctx.agent.get({ agentID, location: { directory: home } }).catch(() => { missing.push(agentID); });
+		if (missing.length) throw new MissingAgents(`Agent not found: ${missing.join(", ")}. Link the file${missing.length > 1 ? "s" : ""} and restart OpenCode: ${missing.map((name) => `ln -s ${join(AGENTS, `${name}.md`)} ~/.config/opencode/agents/${name}.md`).join("; ")}. No review started and no failure was counted.`);
+	}
+
 	type Options = { dryRun: boolean; full: boolean };
 	async function start(candidate: Candidate, state: State, options: Options): Promise<string> {
+		await requireAgents();
 		// An already reviewed head has no new range, so a repeat review covers the whole PR.
 		const last = !options.full && state.reviewed && state.reviewed !== candidate.head ? state.reviewed : undefined;
 		const run: Run = { ...candidate, ...(last ? { last } : {}), dryRun: options.dryRun };
@@ -204,6 +217,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 				if (await launch(next, { dryRun: cfg.dryRun, full: false, force: false })) return;
 			} catch (error) {
 				deps.report(`could not start the review of ${label(next)}`, error);
+				if (error instanceof MissingAgents) return;
 			}
 		}
 	}
@@ -212,9 +226,12 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		const key = prKey(run);
 		return serial(`pr-shepherd:review-post:${key}`, async () => {
 			if ((await load(run))?.reviewed === run.head) return { content: `The review of ${run.head.slice(0, 7)} is already recorded. Stop.` };
-			const view: { state?: unknown; headRefOid?: unknown } = JSON.parse(await gh(["pr", "view", run.url, "--json", "state,headRefOid"]));
-			if (view.state !== "OPEN") throw new Error(`${label(run)} is no longer open. Nothing was posted.`);
-			if (view.headRefOid !== run.head) throw new Error(`${label(run)} has a new head (${String(view.headRefOid).slice(0, 7)}). You reviewed ${run.head.slice(0, 7)}. Nothing was posted; the next pulse reviews the new head.`);
+			// A dry run writes only a local report, so it may review a merged or closed PR at its final head.
+			if (!run.dryRun) {
+				const view: { state?: unknown; headRefOid?: unknown } = JSON.parse(await gh(["pr", "view", run.url, "--json", "state,headRefOid"]));
+				if (view.state !== "OPEN") throw new Error(`${label(run)} is no longer open. Nothing was posted.`);
+				if (view.headRefOid !== run.head) throw new Error(`${label(run)} has a new head (${String(view.headRefOid).slice(0, 7)}). You reviewed ${run.head.slice(0, 7)}. Nothing was posted; the next pulse reviews the new head.`);
+			}
 			abort.throwIfAborted();
 			const changed = await files(run);
 			const diff = new Map(changed.map((file) => [file.filename, diffLines(file.patch ?? "")]));
@@ -312,7 +329,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 
 	const startTool: Tool = {
 		name: "review_request_start",
-		description: "Start a PR review now, even without a review request and for any owner. Returns the review session ID. Only from the owner's normal chat.",
+		description: "Start a PR review now, even without a review request and for any owner. A dry run can also review a merged or closed PR at its final head. Returns the review session ID. Only from the owner's normal chat.",
 		input: {
 			type: "object",
 			properties: {
@@ -332,10 +349,11 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 			const output = await gh(["pr", "view", raw.pr.trim(), "--json", "url,title,state,headRefOid,baseRefOid"]);
 			const view: { headRefOid?: unknown; baseRefOid?: unknown; state?: unknown } = JSON.parse(output);
 			const found = parsePullRequest(output);
-			if (view.state !== "OPEN" || typeof view.headRefOid !== "string" || typeof view.baseRefOid !== "string") throw new Error(`${label(found)} is not open. Only an open PR can be reviewed.`);
+			const dryRun = raw.dryRun === true || cfg.dryRun;
+			if (typeof view.headRefOid !== "string" || typeof view.baseRefOid !== "string") throw new Error(`GitHub returned no head for ${label(found)}.`);
+			if (view.state !== "OPEN" && !(dryRun && (view.state === "MERGED" || view.state === "CLOSED"))) throw new Error(`${label(found)} is not open. Only a dry run can review a merged or closed PR.`);
 			await ctx.permission.assert({ sessionID: context.sessionID, agent: context.agent, action: "shepherd.review_request_start", resources: [found.url], source: { type: "tool", messageID: context.messageID, id: context.id } });
 			const candidate: Candidate = { ...found, head: view.headRefOid, base: view.baseRefOid };
-			const dryRun = raw.dryRun === true || cfg.dryRun;
 			const id = await launch(candidate, { dryRun, full: raw.full === true, force: true });
 			if (!id) throw new Error(`Could not start a review of ${label(found)}.`);
 			return { content: `Started review session ${id} for ${label(found)} at ${candidate.head.slice(0, 7)}.${dryRun ? ` Dry run: the report will be written to ${reportPath(home, candidate)}. Nothing is posted.` : " It posts one review to GitHub when it finishes."}` };

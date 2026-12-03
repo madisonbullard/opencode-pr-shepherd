@@ -123,7 +123,11 @@ For each review the plugin:
 `shepherd.review_request_start` starts the same review flow for one PR now. Use
 it from your normal chat session. PR leads, planners, advisors, reviewers, the
 assistant, and sub-sessions cannot call it. It works without a review request and
-for any owner, outside `reviewRequests.orgs` too. The PR must be open. The tool
+for any owner, outside `reviewRequests.orgs` too. The PR must be open, except for a
+dry run: a dry run can also review a merged or closed PR at its final head
+(fetched from `refs/pull/N/head`), to compare the bot with past human reviews.
+The post tool skips its open and unchanged-head checks for a dry run, and still
+writes the report. A real post stays open-only. The tool
 asks for permission first, like `shepherd.request_next_steps`.
 
 | Input    | Meaning |
@@ -135,6 +139,11 @@ asks for permission first, like `shepherd.request_next_steps`.
 It returns the review session ID. For a dry run it also returns the report path.
 The one-review-per-PR rule holds: if a review already runs for the PR, the tool
 refuses. A manual start ignores the failure limit for a head.
+
+Before any start, the plugin checks that the four review agents exist. OpenCode
+loads agent files when it starts, so a file linked later is missing until you
+restart it. A missing agent fails the start at once with the `ln -s` fix. No
+clone or session is made, and the attempt does not count as a failure.
 
 ### Agents
 
