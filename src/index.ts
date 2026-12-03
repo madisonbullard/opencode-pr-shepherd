@@ -856,6 +856,8 @@ export default Plugin.define({
 									? "busy"
 									: leadSession.outcome === "interrupted"
 										? "interrupted"
+										: leadSession.outcome === "failed"
+											? "failed (check session for error)"
 										: leadSession.time?.updated
 											? `idle (${formatAge(leadSession.time.updated)})`
 											: "idle";

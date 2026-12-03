@@ -1346,6 +1346,16 @@ test("shepherd.status shows live lead activity, workspace health, cached GitHub 
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
+test("shepherd.status does not report a failed lead as idle", async () => {
+	const tools = commands();
+	const app = await harness({ entries: [entries[0]], leadOutcome: "failed" });
+	try {
+		const out = (await app.call("status", {}, "socket")).content as string;
+		expect(out).toContain("Lead: failed");
+		expect(out).not.toContain("Lead: idle");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
 test("shepherd.ready and shepherd.merge enforce the advisor panel and execute gh safely", async () => {
 	const tools = commands();
 	const pr = entries[0].pr;
