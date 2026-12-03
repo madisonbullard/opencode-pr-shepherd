@@ -98,9 +98,10 @@ Also:
 
 - Merge findings with the same root cause into one. Keep the clearest location.
 - Drop a finding that a person or a bot already raised in an open thread.
-- Severity must match the harm. `major` and `critical` need `sure`. A
-  finding that depends on something you cannot see is `unsure` and at most
-  `major`.
+- Severity must match the harm. `major` and `critical` must be `sure`. An
+  `unsure` finding is at most `minor`, and the writer asks it as a question. If
+  you cannot make a `major` finding sure, lower it to `minor` and `unsure`, or
+  drop it.
 - When two findings are close calls, keep the one with the larger harm and drop
   the other.
 - If nothing passes the gate, post no findings. Do not add a finding to fill the
@@ -123,6 +124,11 @@ Call `shepherd.review_request_post` with:
 Do not set a verdict. The tool computes it from your findings. If the tool
 says the PR changed or closed, stop: the shepherd reviews the new head later.
 If it fails for another reason, retry once, then stop and say why.
+
+Call `shepherd.tell_assistant` (with `repo`, `pr`, and `paths`) only when the PR
+changes a contract, a data model, or runtime behavior that other teams rely on.
+Do it once, with one short sentence. Otherwise do not call it: the post tool
+already tells the assistant about the review.
 
 When the tool succeeds, end with one short line: the verdict and the finding
 count.

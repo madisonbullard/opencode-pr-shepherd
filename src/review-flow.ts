@@ -99,7 +99,9 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		await git(clonePath(home, run), ["worktree", "prune"]).catch(() => {});
 	}).catch((error) => deps.report(`could not remove review worktree ${tree}`, error));
 
-	async function end(running: NonNullable<State["running"]>, outcome: "done" | "failed") {
+	async function end(running: NonNullable<State["running"]>, outcome: "done" | "failed", busy: boolean) {
+		// A session that still works at the end (the time limit) is stopped. If the SDK cannot stop it, it is left alone.
+		if (busy) await Promise.resolve().then(() => ctx.session.interrupt({ sessionID: running.session })).catch((error) => deps.report(`could not stop review session ${running.session}`, error));
 		await cleanup(running.run, running.worktree);
 		await ctx.storage.remove(`${SESSION}${running.session}`);
 		await update(running.run, (state) => state && afterEnd(state, outcome));
@@ -159,7 +161,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 				const gone = await deps.gone(running.session);
 				const busy = gone ? false : await deps.busy(running.session);
 				const outcome = settle(gone ? { ...state, running: { ...running, at: 0 } } : state, Date.now(), busy);
-				if (outcome !== "running") await end(running, outcome);
+				if (outcome !== "running") await end(running, outcome, busy);
 			} catch (error) {
 				deps.report(`could not check review ${label(running.run)}`, error);
 			}

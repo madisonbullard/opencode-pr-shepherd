@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import {
-	afterEnd, decodeState, diffLines, failure, GRACE_MS, inOrgs, parseReview, parseSearch, pick, prKey, renderReview, renderReport,
+	afterEnd, decodeState, diffLines, failure, GRACE_MS, MAX_RUN_MS, inOrgs, parseReview, parseSearch, pick, prKey, renderReview, renderReport,
 	reviewerWrite, reviewTask, searchQuery, settle, verdict, wantsReview, worktreePath, type Candidate, type Review, type Run, type State,
 } from "./review-requests";
 
@@ -65,6 +65,9 @@ test("a review ends as done only when its head was posted, and only after the gr
 	const state: State = { requestedAt: 1, running: { session: "s", at: 1000, worktree: "w", run } };
 	expect(settle(state, 1000 + GRACE_MS - 1, false)).toBe("running");
 	expect(settle(state, 1000 + GRACE_MS, true)).toBe("running");
+	expect(settle(state, 1000 + MAX_RUN_MS - 1, true)).toBe("running");
+	expect(settle(state, 1000 + MAX_RUN_MS, true)).toBe("failed");
+	expect(settle({ ...state, reviewed: run.head }, 1000 + MAX_RUN_MS, true)).toBe("done");
 	expect(settle(state, 1000 + GRACE_MS, false)).toBe("failed");
 	expect(settle({ ...state, reviewed: run.head }, 1000 + GRACE_MS, false)).toBe("done");
 	expect(settle({ ...state, reviewed: sha("c") }, 1000 + GRACE_MS, false)).toBe("failed");
@@ -96,12 +99,14 @@ const finding = (extra: object = {}) => ({ path: "src/a.ts", line: 10, severity:
 
 test("a structured review needs valid findings, a summary, and four scores from 1 to 10", () => {
 	expect(parseReview(input()).findings).toEqual([]);
-	expect(parseReview(input([finding({ start_line: 8, confidence: "unsure" })])).findings[0]).toMatchObject({ path: "src/a.ts", line: 10, start: 8, sure: false, severity: "major" });
+	expect(parseReview(input([finding({ start_line: 8, confidence: "unsure", severity: "minor" })])).findings[0]).toMatchObject({ path: "src/a.ts", line: 10, start: 8, sure: false, severity: "minor" });
 	for (const bad of [
 		{ ...input(), findings: "none" },
 		{ ...input(), summary: " " },
 		input([finding({ severity: "blocker" })]),
 		input([finding({ confidence: "maybe" })]),
+		input([finding({ confidence: "unsure", severity: "major" })]),
+		input([finding({ confidence: "unsure", severity: "critical" })]),
 		input([finding({ line: 0 })]),
 		input([finding({ line: 1.5 })]),
 		input([finding({ start_line: 10 })]),
@@ -113,6 +118,11 @@ test("a structured review needs valid findings, a summary, and four scores from 
 		{ ...input(), scores: { completeness: score() } },
 		"text",
 	]) expect(() => parseReview(bad)).toThrow();
+});
+
+test("an unsure finding is at most minor; the error says how to fix it", () => {
+	expect(() => parseReview(input([finding({ confidence: "unsure", severity: "major" })]))).toThrow("at most minor");
+	expect(parseReview(input([finding({ confidence: "unsure", severity: "minor" }), finding({ confidence: "unsure", severity: "nit", line: 3 })])).findings).toHaveLength(2);
 });
 
 test("diff lines are the new-side lines in a patch's hunks", () => {

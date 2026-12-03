@@ -1561,6 +1561,17 @@ test("tell_assistant queues an understanding change for the assistant with the P
 	} finally { await app.cleanup?.(); }
 });
 
+test("a pr-reviewer can tell the assistant; its stage agents cannot", async () => {
+	const app = await harness({ assistant: true, reviews: true });
+	try {
+		await app.call("tell_assistant", { title: "Queue contract changed", body: "Jobs now carry a version field.", urgency: "digest", repo: "acme/docs", pr: entries[0].pr.url }, "socket", "pr-reviewer");
+		const [event] = [...app.stored].filter(([key]) => key.startsWith("assistant/inbox/")).map(([, value]) => value);
+		expect(event).toMatchObject({ source: "pr-reviewer", kind: "understanding_change", repo: "acme/docs" });
+		expect(Object.keys((await app.modelContext("socket", "pr-reviewer")).tools)).toContain("shepherd_tell_assistant");
+		for (const agent of ["pr-review-finder", "pr-review-skeptic", "pr-review-writer"]) expect(Object.keys((await app.modelContext("socket", agent)).tools)).not.toContain("shepherd_tell_assistant");
+	} finally { await app.cleanup?.(); }
+});
+
 test("with the assistant off, tell_assistant is not registered", async () => {
 	const app = await harness();
 	try {

@@ -53,6 +53,7 @@ Return JSON only, one entry for each candidate id:
 - `stands`: you tried and could not disprove it. Repeat its severity and confidence.
 - `refuted`: the code disproves it. Name the guard or fact.
 - `downgrade`: the problem is real but smaller, or less certain, than claimed. Give
-  the new severity and confidence.
+  the new severity and confidence. `major` and `critical` must stay `sure`. If
+  you cannot confirm one, make it `unsure` and `minor`.
 
 If two candidates have the same root cause, say so in `evidence`.

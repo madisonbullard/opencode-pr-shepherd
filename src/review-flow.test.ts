@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { reviewRequests } from "./review-flow";
-import { decodeState, GRACE_MS, prKey, type Candidate } from "./review-requests";
+import { decodeState, GRACE_MS, MAX_RUN_MS, prKey, type Candidate } from "./review-requests";
 import { settings } from "./settings";
 
 const root = mkdtempSync(join(tmpdir(), "shepherd-flow-test-"));
@@ -21,7 +21,7 @@ const finding = (extra: object = {}) => ({ path: "src/a.ts", line: 2, severity: 
 
 type Handler = (command: string, args: readonly string[]) => string | undefined;
 
-function setup(options: { nodes?: object[]; settings?: object; handler?: Handler; busy?: boolean; gone?: Set<string>; reviewed?: string } = {}) {
+function setup(options: { nodes?: object[]; settings?: object; handler?: Handler; busy?: boolean; gone?: Set<string>; reviewed?: string; noInterrupt?: boolean } = {}) {
 	const home = mkdtempSync(join(root, "home-"));
 	const stored = new Map<string, unknown>();
 	const calls: string[] = [];
@@ -29,6 +29,7 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 	const created: { id: string; agent: string; title: string; location: { directory: string } }[] = [];
 	const removed: string[] = [];
 	const sent: { sessionID: string; text: string }[] = [];
+	const interrupted: string[] = [];
 	const sessions = new Map<string, { id: string; agent: string; parentID?: string }>();
 	const state = { head: sha("a"), prState: "OPEN", nodes: options.nodes ?? [pr(1)], reviews: "[[]]", rejectComments: false, archiveFails: false, busy: options.busy ?? false };
 	const run = async (command: string, args: readonly string[]) => {
@@ -71,6 +72,7 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 			},
 			async remove({ sessionID }: { sessionID: string }) { removed.push(sessionID); sessions.delete(sessionID); },
 			async synthetic(input: { sessionID: string; text: string }) { sent.push(input); },
+			...(options.noInterrupt ? {} : { async interrupt({ sessionID }: { sessionID: string }) { interrupted.push(sessionID); } }),
 		},
 	};
 	if (options.reviewed) stored.set(key(1), { requestedAt: 1, reviewed: options.reviewed });
@@ -83,7 +85,7 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 	});
 	const execute = (input: object, sessionID: string) => flow.tool.execute(input, { sessionID, signal: AbortSignal.timeout(2000) } as Parameters<typeof flow.tool.execute>[1]);
 	const child = (id: string, agent: string, parentID = "ses_1") => sessions.set(id, { id, agent, parentID });
-	return { flow, state, stored, calls, payloads, created, removed, sent, errors, home, execute, child, sessions };
+	return { flow, state, stored, calls, payloads, created, removed, sent, interrupted, errors, home, execute, child, sessions };
 }
 
 test("a pulse starts one review for the oldest request, in a new worktree, with an archived reviewer session", async () => {
@@ -191,6 +193,58 @@ test("a vanished session ends its review at once", async () => {
 	expect(decodeState(app.stored.get(key(1)))?.running).toBeUndefined();
 });
 
+const age = (app: ReturnType<typeof setup>, ms: number) => {
+	const current = decodeState(app.stored.get(key(1)))!;
+	app.stored.set(key(1), { ...current, running: { ...current.running!, at: Date.now() - ms } });
+};
+
+test("a review still running after 45 minutes is stopped, counted as failed, and cleaned up; the pulse then moves on", async () => {
+	const app = setup();
+	await app.flow.pulse();
+	app.state.busy = true;
+	age(app, MAX_RUN_MS - 60_000);
+	await app.flow.pulse();
+	expect(app.interrupted).toEqual([]);
+	expect(app.created).toHaveLength(1);
+	const worktree = decodeState(app.stored.get(key(1)))!.running!.worktree;
+	age(app, MAX_RUN_MS);
+	await app.flow.pulse();
+	expect(app.interrupted).toEqual(["ses_1"]);
+	expect(app.calls.some((call) => call.includes(`worktree remove --force ${worktree}`))).toBe(true);
+	expect(app.stored.has("review-session/ses_1")).toBe(false);
+	// One failure so far: the same pulse starts a fresh review with a new session.
+	const state = decodeState(app.stored.get(key(1)));
+	expect(state?.failed).toEqual({ head: sha("a"), count: 1 });
+	expect(state?.running?.session).toBe("ses_2");
+});
+
+test("two timeouts for one head stop further tries for that head; an idle review that never posted fails too", async () => {
+	const app = setup();
+	app.stored.set(key(1), { requestedAt: 1, failed: { head: sha("a"), count: 1 } });
+	await app.flow.pulse();
+	app.state.busy = true;
+	age(app, MAX_RUN_MS + 1);
+	app.state.nodes = [pr(1)];
+	await app.flow.pulse();
+	expect(decodeState(app.stored.get(key(1)))).toMatchObject({ failed: { head: sha("a"), count: 2 } });
+	expect(decodeState(app.stored.get(key(1)))?.running).toBeUndefined();
+	const created = app.created.length;
+	await app.flow.pulse();
+	expect(app.created).toHaveLength(created);
+});
+
+test("when the SDK cannot stop a session, the review is still marked failed and cleaned up", async () => {
+	const app = setup({ noInterrupt: true });
+	await app.flow.pulse();
+	app.state.busy = true;
+	age(app, MAX_RUN_MS);
+	app.state.nodes = [];
+	await app.flow.pulse();
+	expect(decodeState(app.stored.get(key(1)))).toMatchObject({ failed: { count: 1 } });
+	expect(app.errors.some((error) => error.includes("could not stop review session ses_1"))).toBe(true);
+	expect(app.calls.some((call) => call.includes("worktree remove --force"))).toBe(true);
+});
+
 async function started(options: Parameters<typeof setup>[0] = {}) {
 	const app = setup(options);
 	await app.flow.pulse();
@@ -237,7 +291,7 @@ test("a clean review approves; unsure or small findings only comment", async () 
 	expect(clean.payloads[0]).toMatchObject({ event: "APPROVE" });
 	expect(clean.payloads[0]).not.toHaveProperty("comments");
 	const soft = await started();
-	await soft.execute(review([finding({ confidence: "unsure", severity: "critical" }), finding({ severity: "minor", line: 3 })]), "ses_1");
+	await soft.execute(review([finding({ confidence: "unsure", severity: "minor" }), finding({ severity: "minor", line: 3 })]), "ses_1");
 	expect(soft.payloads[0].event).toBe("COMMENT");
 });
 

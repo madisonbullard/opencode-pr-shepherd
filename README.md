@@ -105,7 +105,9 @@ time of the request.
 A review starts when the PR is in the results, no review runs for it, and it was
 never reviewed or its head changed. After new commits, the review covers only the
 commits since the last reviewed head. One review starts per pulse. A failure for
-one PR does not stop the pulse. A head that fails twice waits for a new head.
+one PR does not stop the pulse. A head that fails twice waits for a new head. A
+review that runs or idles for 45 minutes without a post is stopped (when the
+SDK allows), counts as failed, and loses its worktree.
 
 For each review the plugin:
 
@@ -139,7 +141,8 @@ do not exist yet).
 `shepherd.review_request_post` works only from a `pr-reviewer` session that the
 plugin started. The agent sends findings (path, line, optional start line,
 severity, confidence, title, body), a summary, and four scores from 1 to 10 with
-reasons. The agent sends no verdict. The tool computes it:
+reasons. An `unsure` finding can be at most `minor`: the tool rejects an unsure
+`major` or `critical` finding. The agent sends no verdict. The tool computes it:
 
 - `REQUEST_CHANGES` only when at least one finding is `sure` and `major` or `critical`.
 - `COMMENT` when every finding is `unsure` or below `major`.
@@ -153,6 +156,9 @@ posts the review again with all comments in the body. The body ends with the
 scorecard and a one-line footer that says the review is automated. A hidden
 marker with the head SHA keeps retries from posting twice. The tool then saves
 the reviewed head and adds a `review_finished` event for the assistant.
+
+A `pr-reviewer` also calls `shepherd.tell_assistant` when the PR changes a
+contract, data model, or runtime behavior that other teams rely on.
 
 Review sessions cannot write to GitHub any other way. The shell guard blocks
 `gh pr review|comment|merge|edit|close`, `gh api` with `-X`/`--method` other

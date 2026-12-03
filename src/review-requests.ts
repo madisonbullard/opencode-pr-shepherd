@@ -10,6 +10,8 @@ export const SESSION = "review-session/";
 export const RULES = "review-rules/";
 // A new session may be idle for a moment before its first turn. Do not call it failed in that time.
 export const GRACE_MS = 2 * 60_000;
+// A review that runs longer is aborted and counts as failed.
+export const MAX_RUN_MS = 45 * 60_000;
 export const MAX_FAILURES = 2;
 const MAX_FINDINGS = 20;
 
@@ -103,7 +105,9 @@ export function pick(candidates: readonly Candidate[], states: ReadonlyMap<strin
 // "running" while the session tree works. Afterwards the posted head tells success from failure.
 export function settle(state: State, now: number, busy: boolean): "running" | "done" | "failed" {
 	const running = state.running;
-	if (!running || busy || now - running.at < GRACE_MS) return "running";
+	if (!running) return "running";
+	const age = now - running.at;
+	if (age < MAX_RUN_MS && (busy || age < GRACE_MS)) return "running";
 	return state.reviewed === running.run.head ? "done" : "failed";
 }
 
@@ -168,6 +172,7 @@ export function parseReview(input: unknown): Review {
 		const severity = (["critical", "major", "minor", "nit"] as const).find((name) => name === finding.severity);
 		if (!severity) throw new Error(`findings[${index}].severity must be critical, major, minor, or nit`);
 		if (finding.confidence !== "sure" && finding.confidence !== "unsure") throw new Error(`findings[${index}].confidence must be sure or unsure`);
+		if (finding.confidence === "unsure" && (severity === "critical" || severity === "major")) throw new Error(`findings[${index}]: an unsure finding can be at most minor. A ${severity} finding must be sure; confirm it from the code, or lower it to minor, or drop it.`);
 		const line = lineNumber(finding.line, `findings[${index}].line`);
 		const start = finding.start_line === undefined ? undefined : lineNumber(finding.start_line, `findings[${index}].start_line`);
 		if (start !== undefined && start >= line) throw new Error(`findings[${index}].start_line must be less than line`);

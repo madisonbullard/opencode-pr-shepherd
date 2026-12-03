@@ -36,7 +36,8 @@ A finding needs code you read. Do not report a guess. Each finding gives:
   in an interface), `minor` (a real defect with a small reach), or `nit`
   (optional polish)
 - `confidence`: `sure` when the code shows the problem and its effect;
-  `unsure` when it depends on something you cannot see
+  `unsure` when it depends on something you cannot see. `major` and `critical`
+  must be `sure`. An `unsure` finding is at most `minor`.
 - `title`: a few words
 - `what_happens`: what goes wrong, and to whom
 - `evidence`: the file and line you read, and why it proves the claim
