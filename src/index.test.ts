@@ -52,6 +52,8 @@ type Options = {
 	childPageSize?: number;
 	owner?: string;
 	outcomeCoalesceMs?: number;
+	// Review requests are off unless a test needs them: they would search GitHub with the real gh.
+	settings?: object;
 };
 
 async function harness(options: Options = {}) {
@@ -125,6 +127,8 @@ async function harness(options: Options = {}) {
 			},
 		},
 		options: {
+			features: { reviewRequests: false },
+			...options.settings,
 			...(options.owner === undefined ? {} : { owner: options.owner }),
 			...(options.outcomeCoalesceMs === undefined ? {} : { outcomeCoalesceMs: options.outcomeCoalesceMs }),
 		},
@@ -1453,4 +1457,90 @@ test("the owner option names the user in agent prompts and plugin messages", asy
 		expect((await generic.modelContext("doc")).system).toEqual([]);
 		expect(generic.toolDescription("send")).toContain("not the user's approval");
 	} finally { await generic.cleanup?.(); }
+});
+
+const ghLog = join(state, "gh.log");
+const emptySearch = JSON.stringify({ data: { viewer: { login: "ada" }, search: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] } } });
+
+// A fake gh that logs each call and answers every search with no requests.
+function searchTools() {
+	const tools = commands();
+	rmSync(ghLog, { force: true });
+	writeFileSync(join(state, "gh"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${ghLog}'\nprintf '%s\\n' '${emptySearch}'\n`, { mode: 0o700 });
+	return { ...tools, gh: () => (existsSync(ghLog) ? readFileSync(ghLog, "utf8") : "") };
+}
+
+test("the poller searches for review requests even when no PR is tracked", async () => {
+	const tools = searchTools();
+	const app = await harness({ directory: HOME, settings: { features: { reviewRequests: true } } });
+	try {
+		expect(await until(() => tools.gh().includes("user-review-requested:@me"))).toBe(true);
+		expect(app.created).toEqual([]);
+		expect(app.toolDescription("review_request_post")).toContain("pr-reviewer only");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("a folder that is not the poller wakes it for review requests when no PR is tracked", async () => {
+	const tools = searchTools();
+	const stored = new Map<string, unknown>([["pulse", Date.now() - 10 * 60_000]]);
+	const app = await harness({ stored, settings: { features: { reviewRequests: true } } });
+	try {
+		expect(await until(() => tools.calls().length > 0)).toBe(true);
+		expect(tools.calls()).toEqual([wakeCall]);
+		expect(tools.gh()).toBe("");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("turning off review requests removes the tool and the GitHub search", async () => {
+	const tools = searchTools();
+	const app = await harness({ directory: HOME });
+	try {
+		await Bun.sleep(300);
+		expect(app.toolDescription("review_request_post")).toBeUndefined();
+		expect(tools.gh()).not.toContain("user-review-requested");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("turning off PR leads removes tracking, takeover, origin rules, and lead polling", async () => {
+	const tools = searchTools();
+	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, settings: { features: { prLeads: false, reviewRequests: false } } });
+	try {
+		await Bun.sleep(300);
+		for (const name of ["track", "untrack", "send", "approve", "status", "ready", "merge", "work_status", "review_plan"]) expect(app.toolDescription(name)).toBeUndefined();
+		expect(tools.gh()).toBe("");
+		expect((await app.modelContext("socket")).system).toEqual([]);
+		await app.after("gh pr create --draft", "socket");
+		expect(app.created).toEqual([]);
+		expect(app.sent).toEqual([]);
+		const event: PermissionEvent = { sessionID: "doc" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [`gh pr merge ${entries[0].pr.url} --squash`] };
+		for (const hook of app.hooks) await hook(event);
+		expect(event.effect).toBe("allow");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("review agents get no PR lead origin rules, and a reviewer cannot ask or push", async () => {
+	const app = await harness({ settings: { features: { reviewRequests: true } } });
+	try {
+		const reviewer = await app.modelContext("socket", "pr-reviewer");
+		expect(reviewer.system).toEqual([]);
+		expect(reviewer.tools).not.toHaveProperty("plannotator_inbox");
+		expect(reviewer.tools).not.toHaveProperty("question");
+		expect(reviewer.tools).not.toHaveProperty("shepherd_send");
+		const writer = await app.modelContext("socket", "pr-review-writer");
+		expect(Object.keys(writer.tools)).toEqual([]);
+		app.stored.set("review-session/socket", { run: { owner: "acme", repo: "docs", number: 1, url: entries[0].pr.url, title: "", head: "a".repeat(40), base: "b".repeat(40), dryRun: false }, rules: { review: "", voice: "" } });
+		for (const [effect, command, text] of [["ask", undefined, "do not ask the user"], ["allow", "git push origin HEAD", "review guard"], ["allow", "gh pr review 1 --approve", "review guard"]] as const) {
+			const event: PermissionEvent = { sessionID: "socket" as PermissionEvent["sessionID"], action: command ? "shell" : "edit", effect, resources: [command ?? "a.ts"] };
+			for (const hook of app.hooks) await hook(event);
+			expect(event.effect).toBe("deny");
+			expect(event.message).toContain(text);
+		}
+		for (const tool of ["shepherd_track", "shepherd_send", "shepherd_approve", "question"]) await expect(app.before(tool, {}, "socket", "pr-reviewer")).rejects.toThrow("do not ask the user");
+		await app.before("shepherd_review_request_post", {}, "socket", "pr-reviewer");
+		await expect(app.before("shepherd_review_request_post", {}, "socket", "pr-review-finder")).rejects.toThrow("only shepherd.review_request_post");
+		await app.before("shepherd_track", {}, "socket", "build");
+		const other: PermissionEvent = { sessionID: "core" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: ["git push origin HEAD"] };
+		for (const hook of app.hooks) await hook(other);
+		expect(other.effect).toBe("allow");
+	} finally { await app.cleanup?.(); }
 });

@@ -45,6 +45,8 @@ import { baseline, decodeCursor, digest, mergeCommand, mergeProblems, prTarget, 
 import { agentMessage, directSessionWrite, inboxCommand, INBOX_BLOCKED, routing } from "./routing";
 import { reviews } from "./reviews";
 import { planning, planningRevision } from "./planning";
+import { reviewRequests } from "./review-flow";
+import { settings } from "./settings";
 
 // The pulse runs only in the plugin instance of this folder. OpenCode keeps one instance for
 // each folder, so this instance is the only poller and the only writer of cursors.
@@ -110,6 +112,8 @@ export default Plugin.define({
 		// The `owner` option names the person the agents work for. Without it, prompts say "the user".
 		const owner = typeof ctx.options.owner === "string" && ctx.options.owner.trim() ? ctx.options.owner.trim() : undefined;
 		const user = owner ?? "the user";
+		const cfg = settings(ctx.options);
+		const leads = cfg.features.prLeads;
 		const users = owner ? `${owner}'s` : "the user's";
 		const outcomeCoalesceMs =
 			typeof ctx.options.outcomeCoalesceMs === "number" && Number.isFinite(ctx.options.outcomeCoalesceMs) && ctx.options.outcomeCoalesceMs >= 0
@@ -234,11 +238,13 @@ export default Plugin.define({
 			return await trackedFor(sessionID) ?? decodeTracked(await ctx.storage.get(`route/${await root(sessionID)}`));
 		}
 
-		const execution = await planning(ctx, ownedFor, {
+		// Without PR leads, the planning and panel modules register no tools.
+		const leadContext: Plugin.Context = leads ? ctx : Object.assign(Object.create(ctx), { tool: { ...ctx.tool, transform: async () => {} } });
+		const execution = await planning(leadContext, ownedFor, {
 			revision: planningRevision,
 			async active() { return Object.keys(await activeSessions()); },
 		});
-		const panel = await reviews(ctx, ownedFor, undefined, {
+		const panel = await reviews(leadContext, ownedFor, undefined, {
 			enabled: execution.enabled,
 			assertPlanner: execution.assertPlanner,
 		});
@@ -402,11 +408,18 @@ export default Plugin.define({
 			return lead.id;
 		}
 
-		await ctx.tool.transform((editor) => {
-			editor.namespace({
+		const review = cfg.features.reviewRequests ? reviewRequests(ctx, cfg.reviewRequests, {
+			home: HOME, run, report, root, gone: (sessionID) => gone(sessionID), signal: controller.signal,
+			busy: (sessionID) => { activity = undefined; return treeBusy(sessionID); },
+		}) : undefined;
+
+		await ctx.tool.transform((all) => {
+			all.namespace({
 				name: "shepherd",
 				description: "Track the pull request that the PR shepherd watches and wakes this session for",
 			});
+			if (review) all.add(review.tool);
+			const editor = { add: (tool: Parameters<typeof all.add>[0]) => { if (leads) all.add(tool); } };
 			editor.add({
 				name: "track",
 				description: "Hand a pull request to its own PR lead session. An existing lead keeps ownership.",
@@ -854,7 +867,7 @@ export default Plugin.define({
 					? content
 					: content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
 			const url = createdPullRequest(command, output);
-			if (!url) return;
+			if (!url || !leads) return;
 			try {
 				const sessionID = await root(event.sessionID);
 				if (await trackedFor(sessionID)) return;
@@ -929,6 +942,7 @@ export default Plugin.define({
 
 		// Reject calls from older tool snapshots too, including nested Code Mode calls.
 		await ctx.tool.hook("execute.before", async (event) => {
+			review?.before(event);
 			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_review_detail", "shepherd_approve", "shepherd_ready", "shepherd_merge"].includes(event.tool)) throw new ToolError({ message: "Advisors report only to their PR lead with shepherd.review_submit." });
 			if (event.tool === "shepherd_approve" && (event.agent === LEAD || await ownedFor(event.sessionID))) throw new ToolError({ message: "Only a top-level non-lead parent session can record user approvals." });
 			if (event.tool === "shepherd_ask" || (event.tool === "question" && (event.agent === LEAD || event.agent === ADVISOR || await ownedFor(event.sessionID)))) throw new ToolError({ message: "Do not ask the user. Send the question to the parent with shepherd.tell_origin." });
@@ -944,6 +958,7 @@ export default Plugin.define({
 		// the lead's own children get one line.
 		async function channelContext(event: SessionContext) {
 			delete event.tools[INBOX_TOOL];
+			if (await review?.context(event)) return;
 			if (owner && [LEAD, ADVISOR, PLANNER].includes(event.agent)) event.system.push({ type: "text", text: `The user is ${owner}.` });
 			if (event.agent === ADVISOR) {
 				delete event.tools.question;
@@ -965,7 +980,7 @@ export default Plugin.define({
 				delete event.tools.shepherd_ready;
 				delete event.tools.shepherd_merge;
 				const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
-				if (session && !session.parentID) event.system.push({ type: "text", text: originRules(owner ?? "the user") });
+				if (leads && session && !session.parentID) event.system.push({ type: "text", text: originRules(owner ?? "the user") });
 				else if (session?.parentID) {
 					delete event.tools.shepherd_send;
 					delete event.tools.shepherd_approve;
@@ -981,6 +996,7 @@ export default Plugin.define({
 		await ctx.session.hook("generate", channelContext);
 
 		await ctx.permission.hook("evaluate", async (event) => {
+			if (await review?.guard(event)) return;
 			if (event.effect === "ask" && (event.agent === LEAD || await ownedFor(event.sessionID))) {
 				event.effect = "deny";
 				event.message = "PR leads do not ask the user. Send this blocker to the parent with shepherd.tell_origin; do not bypass it.";
@@ -997,6 +1013,7 @@ export default Plugin.define({
 				event.message = "PR shepherd routing guard: use shepherd.send or shepherd.tell_origin, not session API writes.";
 				return;
 			}
+			if (!leads) return;
 			const commands = event.resources.flatMap((resource) => segments(expandSimpleVars(resource)));
 			const ready = commands.flatMap((command) => {
 				const request = readyCommand(command);
@@ -1234,7 +1251,7 @@ export default Plugin.define({
 		async function coordinate() {
 			await ctx.storage.set("pulse", Date.now());
 			const live: Tracked[] = [];
-			for (const entry of await watching()) {
+			for (const entry of leads ? await watching() : []) {
 				try {
 					if (await gone(entry.sessionID)) {
 						await forget(entry.pr);
@@ -1256,7 +1273,7 @@ export default Plugin.define({
 			running = true;
 			try {
 				if (coordinator) await coordinate();
-				else if ((await watching()).length > 0) await ensurePoller(controller.signal);
+				else if (review || (await watching()).length > 0) await ensurePoller(controller.signal);
 			} catch (error) {
 				if (!controller.signal.aborted) report(coordinator ? "pulse failed" : "could not wake the poller", error);
 			} finally {
@@ -1264,10 +1281,27 @@ export default Plugin.define({
 			}
 		}
 
+		// Review requests need no tracked PR, and a slow clone must not delay the PR pulse.
+		let reviewing = false;
+		async function reviewTick() {
+			if (!review || !coordinator || reviewing) return;
+			reviewing = true;
+			try {
+				await review.pulse();
+			} catch (error) {
+				if (!controller.signal.aborted) report("review request pulse failed", error);
+			} finally {
+				reviewing = false;
+			}
+		}
+
 		const timer = setInterval(() => void tick(), POLL_MS);
+		const reviewTimer = review && coordinator ? setInterval(() => void reviewTick(), cfg.reviewRequests.pollMs) : undefined;
 		void tick();
+		void reviewTick();
 		return async () => {
 			clearInterval(timer);
+			clearInterval(reviewTimer);
 			for (const originID of [...outcomeBatches.keys()]) await flushOutcomes(originID);
 			controller.abort();
 		};
