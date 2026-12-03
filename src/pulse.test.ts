@@ -114,6 +114,31 @@ group("step", () => {
 		]);
 	});
 
+	test("sticky bot status comment edits stay quiet unless they report positive findings", () => {
+		const comments = [
+			post("cr", "coderabbitai[bot]", "> [!NOTE]\n> Review in progress"),
+			post("ss", "surespect[bot]", "## SureSpect review\nRunning checks"),
+			post("wiz", "wiz-7ac2d0dfd6[bot]", "### Wiz Scan Summary\nScanning..."),
+			post("sock", "socket-security[bot]", "Review the following changes in direct dependencies"),
+		];
+		const base = baseline(snapshot({ comments }));
+		const noisyEdits = [
+			{ ...comments[0], body: "> [!NOTE]\n> Finishing touches applied", edited: "2026-10-14T12:01:00Z" },
+			{ ...comments[1], body: "## SURESPECT REVIEW\nNo issues yet", edited: "2026-10-14T12:01:00Z" },
+			{ ...comments[2], body: "### Wiz Scan Summary\n0 vulnerabilities found", edited: "2026-10-14T12:01:00Z" },
+			{ ...comments[3], body: "Review the following changes in direct dependencies: updated", edited: "2026-10-14T12:01:00Z" },
+			post("cr-zero", "coderabbitai[bot]", "No actionable comments were generated in the recent review."),
+		];
+		const quiet = step(base, snapshot({ comments: noisyEdits }), T0);
+		expect(quiet.deliver).toEqual([]);
+		const withFindings = [
+			{ ...noisyEdits[0], body: "> [!NOTE]\n> **Actionable comments posted: 2**", edited: "2026-10-14T12:02:00Z" },
+			...noisyEdits.slice(1),
+		];
+		const loud = step(quiet.cursor, snapshot({ comments: withFindings }), T0 + 60_000);
+		expect(texts(loud.deliver)).toEqual(["edited comment by coderabbitai[bot]: [!NOTE] [2 actionable]"]);
+	});
+
 	test("legacy cursors upgrade without replaying history and still deliver later real edits", () => {
 		const original = post("c1", "coderabbitai[bot]", "Two findings");
 		const current = snapshot({ comments: [original] });
@@ -221,7 +246,7 @@ group("pr-lead.md", () => {
 			MARKER, "rate limiting", "Its existing findings, required checks, and human approvals still apply",
 			"shepherd.review_plan", "3–5", "new round", "The user must explicitly approve", "A draft never gets reviewers",
 			"--match-head-commit", "reports MERGED", "force: false", "Leave it archived", "Never delete a session or archive another one",
-			"git worktree add --detach",
+			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", "shepherd.review_detail",
 		]) expect(text).toContain(rule);
 	});
 	test("removes every worktree and Rift the PR created and drops retired channels", async () => {

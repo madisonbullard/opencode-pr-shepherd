@@ -60,8 +60,27 @@ const id = (seenVersion: string) => seenVersion.slice(0, seenVersion.lastIndexOf
 
 function noFindings(post: Post): boolean {
 	if (!post.bot || ("state" in post && post.state !== "COMMENTED")) return false;
+	const clean = post.body.trim().replace(/[*_`]/g, "");
 	// Match only the whole message. A zero count followed by other feedback still needs review.
-	return /^(?:no new (?:comments|findings)|no issues found|actionable comments posted:\s*0|(?:review in progress|still reviewing)(?:\s*\(\d+\/\d+\))?)[.!…]?$/i.test(post.body.trim().replace(/[*_`]/g, ""));
+	return /^(?:no new (?:comments|findings)|no issues found|no actionable comments(?: were generated(?: in the recent review)?)?|actionable comments posted:\s*0|(?:review in progress|still reviewing)(?:\s*\(\d+\/\d+\))?)[.!…]?$/i.test(clean);
+}
+
+// Sticky bot status/summary comments (CodeRabbit [!NOTE]/Walkthrough, SureSpect headers,
+// Wiz/Socket/Blacksmith/Mintlify dashboards) are edited repeatedly per push without new findings.
+const STICKY_BOT_SUMMARY = /^(?:\[!(?:note|tip|important|caution|warning)\]|(?:summary(?:\s+by\s+\w+)?|walkthrough|sequence\s+diagram|poem|finishing\s+touches|surespect\s+review|wiz\s+scan\s+summary|socket\s+security|review\s+the\s+following\s+changes|no\s+actionable\s+comments|actionable\s+comments\s+posted:\s*0|review\s+in\s+progress|still\s+reviewing|blacksmith|mintlify|deployment\s+preview)\b)/i;
+
+function hasPositiveFindings(body: string): boolean {
+	for (const [pattern] of BOT_COUNTS) {
+		const match = pattern.exec(body);
+		if (match && Number(match[1]) > 0) return true;
+	}
+	return false;
+}
+
+function stickyBotEdit(post: Post, edited: boolean): boolean {
+	if (!post.bot || !edited) return false;
+	if (hasPositiveFindings(post.body)) return false;
+	return STICKY_BOT_SUMMARY.test(summary(post.body));
 }
 
 function posts(snapshot: Snapshot): Post[] {
@@ -109,7 +128,10 @@ export function step(previous: Cursor, snapshot: Snapshot, _now?: number): Step 
 		});
 	}
 	for (const comment of snapshot.comments) {
-		consider(comment, (verb) => `${verb} comment by ${who(comment)}: ${summary(comment.body)}${hint(comment.body)}`);
+		consider(comment, (verb) => {
+			if (stickyBotEdit(comment, verb === "edited")) return null;
+			return `${verb} comment by ${who(comment)}: ${summary(comment.body)}${hint(comment.body)}`;
+		});
 	}
 	for (const thread of snapshot.threads) {
 		for (const comment of thread.comments) {

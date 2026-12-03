@@ -47,7 +47,7 @@ type Options = {
 	running?: Set<string>;
 	accepted?: Map<string, string>;
 	afterDelivery?: () => void;
-	children?: { id: string; created: number; updated: number; parentID?: string }[];
+	children?: { id: string; created: number; updated: number; parentID?: string; agent?: string }[];
 	leadOutcome?: "succeeded" | "failed" | "interrupted";
 	childPageSize?: number;
 	owner?: string;
@@ -68,8 +68,9 @@ async function harness(options: Options = {}) {
 	const assertions: string[] = [];
 	let deniedAction: string | undefined;
 	const created: { id: string; agent: string }[] = [];
+	const deletedSessions: string[] = [];
 	const sessions: { id: string; title: string; agent: string; parentID?: string; time: { created: number; updated?: number }; location: { directory: string } }[] = ["socket", "renewal", "doc", "core", "helper"].map((id) => ({ id, title: `${id} title`, agent: ["doc", "core", "helper"].includes(id) ? "pr-lead" : "build", ...(id === "helper" ? { parentID: "doc" } : {}), time: { created: 0, updated: 0 }, location: { directory: options.sessionDirectory ?? state } }));
-	for (const child of options.children ?? []) sessions.push({ id: child.id, title: child.id, agent: "pr-advisor", parentID: child.parentID ?? "doc", time: { created: child.created, updated: child.updated }, location: { directory: options.sessionDirectory ?? state } });
+	for (const child of options.children ?? []) sessions.push({ id: child.id, title: child.id, agent: child.agent ?? "pr-advisor", parentID: child.parentID ?? "doc", time: { created: child.created, updated: child.updated }, location: { directory: options.sessionDirectory ?? state } });
 	const children = sessions.filter((session) => session.parentID === "doc");
 	const pageSize = options.childPageSize ?? 100;
 	writeFileSync(join(state, "children.json"), JSON.stringify({ data: children.slice(0, pageSize), cursor: children.length > pageSize ? { next: "page-two" } : {} }));
@@ -98,6 +99,7 @@ async function harness(options: Options = {}) {
 				created.push(session);
 				return session;
 			},
+			async remove(input: { sessionID: string }) { deletedSessions.push(input.sessionID); },
 			async update(input: { sessionID: string }) { renamed.push(input.sessionID); },
 			async prompt(input: { sessionID: string; text: string; metadata?: object }) { sent.push({ ...input, type: "user" }); },
 			async synthetic(input: { id?: string; sessionID: string; text: string; metadata?: object }) {
@@ -131,7 +133,7 @@ async function harness(options: Options = {}) {
 	return {
 		toolDescription(name: string) { return tools.get(name)?.description; },
 		addAdvisor(id: string) { sessions.push({ id, title: id, agent: "pr-advisor", parentID: "doc", time: { created: Date.now() }, location: { directory: options.sessionDirectory ?? state } }); },
-		sent, created, hooks, removed, renamed, sessionHooks, stored, assertions, denyPermission(action: string) { deniedAction = action; },
+		sent, created, deletedSessions, hooks, removed, renamed, sessionHooks, stored, assertions, denyPermission(action: string) { deniedAction = action; },
 		async before(tool: string, input: unknown, sessionID: string, agent?: string) {
 			const event = { tool, input, sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build", messageID: "msg_test", id: "call_test" };
 			for (const hook of toolHooks.get("execute.before") ?? []) await hook(event as Parameters<ToolHook>[0]);
@@ -144,7 +146,7 @@ async function harness(options: Options = {}) {
 			const event = {
 				sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build",
 				system: [] as { type: "text"; text: string }[],
-				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {} },
+				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_send: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {} },
 			};
 			await sessionHooks.get(kind)!(event as unknown as Parameters<SessionHook>[0]);
 			return event;
@@ -1071,7 +1073,7 @@ test("new leads are archived before their first task and keep the parent route",
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
-test("failed archiving never tracks or wakes a new lead", async () => {
+test("failed archiving never tracks or wakes a new lead and removes the orphan session", async () => {
 	const tools = commands({ code: 1, stderr: "archive failed" });
 	writeFileSync(join(state, "gh"), `#!/bin/sh\nprintf '%s\\n' '{"url":"https://github.com/acme/new/pull/3","title":"fix: new"}'\n`, { mode: 0o700 });
 	const app = await harness();
@@ -1079,6 +1081,7 @@ test("failed archiving never tracks or wakes a new lead", async () => {
 		await expect(app.call("track", { pr: "https://github.com/acme/new/pull/3" })).rejects.toThrow("archive failed");
 		expect(app.sent).toEqual([]);
 		expect(app.stored.has("pr/acme/new/3")).toBe(false);
+		expect(app.deletedSessions).toEqual([app.created[0].id]);
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
@@ -1120,6 +1123,71 @@ test("the poller preserves the parent route before forgetting a merged PR", asyn
 		expect(app.sent.at(-1)).toMatchObject({ sessionID: "socket", metadata: { senderSessionID: "doc", authority: "agent" } });
 		expect((await app.call("status", { all: true })).content).not.toContain("docs");
 	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("tell_origin strips a duplicate leading PR link and review_detail returns full advisor evidence", async () => {
+	const tools = commands();
+	const pr = entries[0].pr;
+	writeFileSync(join(state, "gh"), `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ ...pr, state: "OPEN", headRefOid: revision.head, baseRefOid: revision.base })}'\n`, { mode: 0o700 });
+	const app = await harness();
+	try {
+		await app.call("tell_origin", { text: `[${pr.title}](${pr.url}): Ready for review` }, "doc");
+		expect(app.sent[0].text.split(pr.url).length - 1).toBe(1);
+		expect(app.sent[0].text).toContain("Ready for review");
+		const reviewed = completeRound();
+		reviewed.leadSessionID = "doc";
+		reviewed.conclusion = { ...parseConclusion(conclusionInput()), finishedAt: "2026-12-01" };
+		app.stored.set("review/acme/docs/1", reviewed.id);
+		app.stored.set(`review-round/acme/docs/1/${reviewed.id}`, reviewed);
+		const detail = await app.call("review_detail", { pr: pr.url }, "socket");
+		expect(detail.content).toContain("No production load test.");
+		expect(detail.content).toContain("Lead synthesis");
+		await expect(app.call("review_detail", { pr: pr.url }, "renewal")).rejects.toThrow("different campaigns");
+		await expect(app.call("review_detail", { pr: pr.url }, "helper", "pr-advisor")).rejects.toThrow("Advisors");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("untrack clears active review pointers and poller holds wakes while an advisor child is busy", async () => {
+	const tools = commands();
+	const pr = entries[0].pr;
+	writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then printf '%s\\n' '${JSON.stringify({ url: pr.url, title: pr.title })}'; else printf '%s\\n' '${graphql}'; fi\n`, { mode: 0o700 });
+	const stored = new Map<string, unknown>([
+		["review/acme/docs/1", "round-1"],
+		["review-recovery/acme/docs/1", { planID: "round-1", paused: false, reason: "active", updatedAt: 0 }],
+	]);
+	const app = await harness({ stored });
+	try {
+		await app.call("untrack", { pr: pr.url }, "socket");
+		expect(app.removed).toContain("review/acme/docs/1");
+		expect(app.removed).toContain("review-recovery/acme/docs/1");
+	} finally { await app.cleanup?.(); tools.restore(); }
+
+	// Active advisor child prevents observation digest wake until idle.
+	const pollStored = migrated();
+	pollStored.set(docCursor, baseline(parse(graphql, 2)[0]!));
+	const comment = { id: "c1", author: { login: "alex" }, body: "Please check", url: "https://comments/c1", createdAt: "now" };
+	const resp = JSON.stringify({ data: { viewer: { login: "ada" }, p0: { pullRequest: { ...pullRequest, comments: { nodes: [comment] } } } } });
+	const pollTools = commands(undefined, resp);
+	const busyChild = await harness({
+		directory: HOME, entries: [entries[0]], tracking: true, stored: pollStored,
+		running: new Set(["child-adv"]),
+		children: [{ id: "child-adv", created: Date.now(), updated: Date.now() }],
+	});
+	try {
+		await busyChild.settled();
+		expect(busyChild.sent).toEqual([]);
+	} finally { await busyChild.cleanup?.(); pollTools.restore(); }
+});
+
+test("non-lead origin subagents cannot call shepherd.send and do not see it in tools", async () => {
+	const app = await harness({
+		children: [{ id: "origin-worker", parentID: "socket", agent: "general", created: Date.now(), updated: Date.now() }],
+	});
+	try {
+		const ctx = await app.modelContext("origin-worker", "general");
+		expect(ctx.tools).not.toHaveProperty("shepherd_send");
+		await expect(app.call("send", { sessionID: "doc", text: "Hi" }, "origin-worker", "general")).rejects.toThrow("Subagents return results");
+	} finally { await app.cleanup?.(); }
 });
 
 test("the owner option names the user in agent prompts and plugin messages", async () => {

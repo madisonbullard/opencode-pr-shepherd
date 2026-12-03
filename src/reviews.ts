@@ -7,7 +7,7 @@ import { serial } from "./lock";
 import { routing } from "./routing";
 import {
 	advisorPrompt, DOMAINS, PANEL_GUIDANCE, parseAssignment, parseConclusion, parsePlan, parseReport, parseRevision, parseRound,
-	renderReview, reportProblems, reviewProblems, sameRevision, SCORE_NAMES, type Revision, type Round,
+	renderReview, renderScorecard, reportProblems, reviewProblems, sameRevision, SCORE_NAMES, type Revision, type Round,
 } from "./review";
 
 const string = { type: "string", minLength: 1, maxLength: 12_000 } as const;
@@ -358,12 +358,25 @@ export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string)
 					const problems = reviewProblems(candidate, round.revision, conclusion.recommendation === "merge");
 					if (problems.length) throw new Error(problems.join("; "));
 					await ctx.storage.set(roundKey(entry, round.id), candidate);
-					return { content: `${renderReview(candidate, round.revision, entry.pr)}` };
+					return { content: `${renderScorecard(candidate, round.revision, entry.pr)}` };
 				});
 			},
 		});
 	});
 	return {
+		async detail(entry: Tracked, cwd: string, signal: AbortSignal): Promise<string> {
+			return serial(lockKey(entry), async () => {
+				const round = await load(entry);
+				if (!round) return "No advisor panel review is recorded for this PR.";
+				let current: Revision | null = null;
+				try {
+					current = await io.revision(entry, cwd, signal);
+				} catch (error) {
+					if (signal.aborted) throw error;
+				}
+				return renderReview(round, current, entry.pr);
+			});
+		},
 		async recover(entry: Tracked, revision: Revision, active: () => Promise<{ [id: string]: unknown }>, signal: AbortSignal) {
 			await serial(lockKey(entry), async () => {
 				const state = parseRecovery(await ctx.storage.get(recoveryKey(entry)));

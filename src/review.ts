@@ -279,6 +279,35 @@ export function advisorPrompt(round: Round, advisor: Advisor, url: string): stri
 const NAMES: { [K in ScoreName]: string } = { completeness: "Completeness", correctness: "Correctness", robustness: "Robustness", simplicity: "Simplicity", shouldMerge: "Should merge" };
 const cell = (value: string) => value.replaceAll("|", "\\|").replace(/\r?\n/g, " ");
 const showScore = (value: Score, name: ScoreName) => value.value === null ? "Not assessed" : `${value.value}${name === "shouldMerge" ? "%" : "/100"}`;
+export function renderScorecard(round: Round, current: Revision | null, pr: { title: string; url: string }): string {
+	const problems = current ? reviewProblems(round, current) : ["Current revision could not be verified; saved review is not a pass", ...reviewProblems(round, round.revision)];
+	const lines = [
+		`[${pr.title}](${pr.url}) — advisor panel (${round.revision.head.slice(0, 7)} on ${round.revision.base.slice(0, 7)})`,
+		`Gate: ${problems.length ? problems.join("; ") : "complete"}. This is not user approval.`,
+		"",
+		"| Review | Completeness | Correctness | Robustness | Simplicity | Should merge | Confidence |",
+		"| --- | --- | --- | --- | --- | --- | --- |",
+	];
+	for (const report of round.reports) lines.push(`| ${cell(report.advisorID)} | ${SCORE_NAMES.map((name) => showScore(report.scores[name], name)).join(" | ")} | ${report.confidence} |`);
+	if (round.conclusion) {
+		lines.push(`| **Lead synthesis** | ${SCORE_NAMES.map((name) => showScore(round.conclusion!.scores[name], name)).join(" | ")} | ${round.conclusion.confidence} |`);
+		lines.push("", `Recommendation: ${round.conclusion.recommendation}. ${round.conclusion.summary}`);
+		if (round.conclusion.disagreements) lines.push(`Disagreements: ${round.conclusion.disagreements}`);
+	}
+	const notable: string[] = [];
+	for (const report of round.reports) {
+		for (const item of report.findings) {
+			const decision = round.conclusion?.dispositions.find((d) => d.advisorID === report.advisorID && d.findingID === item.id);
+			if (!decision || decision.decision === "deferred" || ["blocker", "major"].includes(item.severity)) {
+				notable.push(`- ${item.severity} (${report.advisorID}/${item.id}, ${item.location}): ${item.title} — ${decision ? `${decision.decision}: ${decision.reason}` : "unresolved"}`);
+			}
+		}
+	}
+	if (notable.length) lines.push("", "Key findings:", ...notable);
+	lines.push("", `Full advisor evidence: \`shepherd.review_detail({ pr: "${pr.url}" })\`.`);
+	return lines.join("\n");
+}
+
 export function renderReview(round: Round, current: Revision | null, pr: { title: string; url: string }): string {
 	const problems = current ? reviewProblems(round, current) : ["Current revision could not be verified; saved review is not a pass", ...reviewProblems(round, round.revision)];
 	const lines = [

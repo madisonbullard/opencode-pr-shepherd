@@ -126,6 +126,8 @@ export default Plugin.define({
 			await ctx.storage.remove(`monitor/${key(pr)}`);
 			await ctx.storage.remove(`waiting/${key(pr)}`);
 			await ctx.storage.remove(`native-flow/${key(pr)}`);
+			await ctx.storage.remove(`review/${key(pr)}`);
+			await ctx.storage.remove(`review-recovery/${key(pr)}`);
 		}
 
 		// Subagents of a PR session act for that PR too.
@@ -214,19 +216,27 @@ export default Plugin.define({
 				await attach(from.id, pr, cwd, signal, null);
 				return from.id;
 			}
-			const context = await ctx.session
-				.generate({
-					sessionID: from.id,
-					prompt:
-						`Summarize this conversation for a teammate who now takes over the pull request it produced: the goal, what changed, decisions and their reasons, open concerns, and anything ${user} asked for. Plain words, at most 15 lines. Reply with the summary only.`,
-				})
-				.then(
-					(result) => result.text.trim(),
-					(error) => {
-						report(`summary of ${from.id} failed`, error);
-						return "";
-					},
-				);
+			let summaryTimer: ReturnType<typeof setTimeout> | undefined;
+			const context = await Promise.race([
+				ctx.session
+					.generate({
+						sessionID: from.id,
+						prompt:
+							`Summarize this conversation for a teammate who now takes over the pull request it produced: the goal, what changed, decisions and their reasons, open concerns, and anything ${user} asked for. Plain words, at most 15 lines. Reply with the summary only.`,
+					})
+					.then(
+						(result) => result.text.trim(),
+						(error) => {
+							report(`summary of ${from.id} failed`, error);
+							return "";
+						},
+					),
+				new Promise<string>((resolve) => {
+					summaryTimer = setTimeout(() => resolve(""), 15_000);
+				}),
+			]).finally(() => {
+				if (summaryTimer) clearTimeout(summaryTimer);
+			});
 			const lead = await ctx.session.create({
 				title: `PR ${label(pr)}: ${pr.title}`,
 				agent: LEAD,
@@ -237,6 +247,7 @@ export default Plugin.define({
 			try {
 				await run("opencode", ["api", "patch", `/api/session/${lead.id}`, "--data", JSON.stringify({ archived: true })], HOME, signal);
 			} catch (error) {
+				await ctx.session.remove?.({ sessionID: lead.id }).catch(() => {});
 				throw new Error(`Could not archive new PR lead ${lead.id}; no task was sent. ${error instanceof Error ? error.message : String(error)}`);
 			}
 			await attach(lead.id, pr, cwd, signal, from.id);
@@ -297,7 +308,12 @@ export default Plugin.define({
 					if (!entry) throw new Error("This session tracks no PR.");
 					if (!entry.origin) throw new Error(`${label(entry.pr)} has no originating session to tell.`);
 					const title = entry.pr.title.trim().replace(/[\\[\]]/g, "\\$&") || label(entry.pr);
-					const sent = await tellOrigin(entry, `PR lead update for [${title}](${entry.pr.url}):\n\n${text.trim()}`, context.sessionID);
+					const escapedUrl = entry.pr.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+					const cleaned = text
+						.trim()
+						.replace(new RegExp(`^(?:\\[[^\\n]*?\\]\\(${escapedUrl}\\)|${escapedUrl})\\s*(?:[:—–-]+\\s*)?`), "")
+						.trim() || text.trim();
+					const sent = await tellOrigin(entry, `PR lead update for [${title}](${entry.pr.url}):\n\n${cleaned}`, context.sessionID);
 					if (!sent) throw new Error(`Could not reach session ${entry.origin}; see the shepherd error log.`);
 					return { content: `Sent to session ${entry.origin}.` };
 				},
@@ -316,8 +332,27 @@ export default Plugin.define({
 					const call: { sessionID?: unknown; text?: unknown } = input;
 					if (typeof call.sessionID !== "string" || !call.sessionID.trim()) throw new Error("sessionID must be a non-empty string");
 					if (typeof call.text !== "string" || !call.text.trim()) throw new Error("text must be a non-empty string");
+					const caller = await ctx.session.get({ sessionID: context.sessionID });
+					if (caller.parentID && caller.agent !== LEAD && !(await ownedFor(caller.id))) {
+						throw new Error("Subagents return results to their parent directly; only top-level origins and PR leads use shepherd.send.");
+					}
 					await sendAgent(context.sessionID, call.sessionID.trim(), call.text.trim());
 					return { content: `Sent to ${call.sessionID.trim()}.` };
+				},
+			});
+			editor.add({
+				name: "review_detail",
+				description: "Read the full advisor panel report and evidence for a tracked PR in this campaign.",
+				input: PR_INPUT,
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					if (context.agent === ADVISOR) throw new Error("Advisors report only to their PR lead with shepherd.review_submit.");
+					const session = await ctx.session.get({ sessionID: context.sessionID });
+					const pr = await view(prArgument(input), session.location.directory, context.signal);
+					const entry = (await watching()).find((item) => key(item.pr) === key(pr));
+					if (!entry) throw new Error(`${label(pr)} is not tracked.`);
+					await (await routes()).assertRoute(context.sessionID, entry.sessionID);
+					return { content: await panel.detail(entry, session.location.directory, context.signal) };
 				},
 			});
 			editor.add({
@@ -384,7 +419,7 @@ export default Plugin.define({
 				const sessionID = await root(event.sessionID);
 				if (await trackedFor(sessionID)) return;
 				const session = await ctx.session.get({ sessionID });
-				const signal = AbortSignal.timeout(60_000);
+				const signal = AbortSignal.timeout(90_000);
 				const pr = await view(url, session.location.directory, signal);
 				const lead = await handoff(sessionID, pr, session.location.directory, signal);
 				if (lead === sessionID) return;
@@ -454,7 +489,7 @@ export default Plugin.define({
 
 		// Reject calls from older tool snapshots too, including nested Code Mode calls.
 		await ctx.tool.hook("execute.before", async (event) => {
-			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"].includes(event.tool)) throw new ToolError({ message: "Advisors report only to their PR lead with shepherd.review_submit." });
+			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_review_detail"].includes(event.tool)) throw new ToolError({ message: "Advisors report only to their PR lead with shepherd.review_submit." });
 			if (event.tool === "shepherd_ask" || (event.tool === "question" && (event.agent === LEAD || event.agent === ADVISOR || await ownedFor(event.sessionID)))) throw new ToolError({ message: "Do not ask the user. Send the question to the parent with shepherd.tell_origin." });
 			const command = event.tool === "shell" && typeof event.input === "object" && event.input !== null && "command" in event.input ? event.input.command : undefined;
 			if (event.tool !== INBOX_TOOL && !(typeof command === "string" && inboxCommand(command))) return;
@@ -468,13 +503,14 @@ export default Plugin.define({
 			if (owner && (event.agent === LEAD || event.agent === ADVISOR)) event.system.push({ type: "text", text: `The user is ${owner}.` });
 			if (event.agent === ADVISOR) {
 				delete event.tools.question;
-				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"]) delete event.tools[name];
+				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_review_detail", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"]) delete event.tools[name];
 			}
 			const owned = await ownedFor(event.sessionID);
 			if (event.agent !== LEAD && !owned) {
 				if (event.agent === ADVISOR) return;
 				const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
 				if (session && !session.parentID) event.system.push({ type: "text", text: originRules(owner ?? "the user") });
+				else if (session?.parentID) delete event.tools.shepherd_send;
 				return;
 			}
 			delete event.tools.question;
@@ -668,11 +704,21 @@ export default Plugin.define({
 			if (cursor) await deliver(entry, cursor);
 		}
 
+		async function treeBusy(sessionID: string): Promise<boolean> {
+			const busy = await activeSessions();
+			if (busy[sessionID]) return true;
+			for (const id of Object.keys(busy)) {
+				const top = await root(id).catch(() => undefined);
+				if (top === sessionID) return true;
+			}
+			return false;
+		}
+
 		async function deliver(entry: Tracked, cursor: Cursor): Promise<Cursor> {
 			const prKey = key(entry.pr);
 			let next = cursor;
 			await ctx.storage.set(`cursor/${prKey}`, next);
-			if ((next.pending.length > 0 || next.delivery) && (await activeSessions())[entry.sessionID]) return next;
+			if ((next.pending.length > 0 || next.delivery) && await treeBusy(entry.sessionID)) return next;
 			if (!next.delivery && next.pending.length > 0) {
 				next = { ...next, pending: [], delivery: { id: `msg_shepherd_${randomUUID().replaceAll("-", "")}`, text: digest(label(entry.pr), entry.pr.url, next.pending) } };
 				await ctx.storage.set(`cursor/${prKey}`, next);

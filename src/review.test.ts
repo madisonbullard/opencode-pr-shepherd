@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { DOMAINS, PANEL_GUIDANCE, parsePlan, parseReport, parseConclusion, reviewProblems, renderReview, advisorPrompt, type Round } from "./review";
+import { DOMAINS, PANEL_GUIDANCE, parsePlan, parseReport, parseConclusion, reviewProblems, renderReview, renderScorecard, advisorPrompt, type Round } from "./review";
 import type { Plugin } from "@opencode/plugin";
 import { reviews } from "./reviews";
 import { revision, planInput, reportInput, round, completeRound, conclusionInput } from "./review.fixture";
@@ -103,6 +103,21 @@ test("advisor prompts are independent, revision-pinned, read-only, and include o
 	expect(prompt.length).toBeLessThan(3000);
 	expect(prompt).not.toContain("No blocking defects remain");
 	expect(prompt).not.toContain('"advisorID": "behavior"');
+});
+
+test("the compact scorecard stays short and points to review_detail for full advisor evidence", () => {
+	const reviewed = completeRound();
+	reviewed.reports[0].findings.push({ id: "minor-1", domain: "simplicity", severity: "minor", title: "Extra helper", location: "a.ts:5", evidence: "Only called once.", recommendation: "Inline it." });
+	const conclusion = conclusionInput();
+	conclusion.dispositions.push({ advisorID: "behavior", findingID: "minor-1", decision: "deferred", reason: "Low impact.", evidence: ["a.ts:5"] });
+	reviewed.conclusion = { ...parseConclusion(conclusion), finishedAt: "2026-12-01" };
+	const card = renderScorecard(reviewed, revision, { title: "fix: retry", url: "https://github.com/o/r/pull/1" });
+	expect(card).toContain("Lead synthesis");
+	expect(card).toContain("90%");
+	expect(card).toContain("minor-1");
+	expect(card).toContain("shepherd.review_detail");
+	expect(card).not.toContain("No production load test.");
+	expect(card.length).toBeLessThan(1200);
 });
 
 test("the parent brief includes all five scores, uncertainty, dissent, and the reviewed revision", () => {
