@@ -65,6 +65,7 @@ async function harness(options: Options = {}) {
 	writeFileSync(join(state, "active.json"), JSON.stringify({ data: Object.fromEntries([...(options.running ?? [])].map((id) => [id, { type: "running" }])) }));
 	let active = options.tracking ?? false;
 	const tools = new Map<string, Tool>();
+	let leadActivity!: (input: { parentID: string; activeSessionIDs: string[] }) => Promise<unknown>;
 	const hooks: PermissionHook[] = [];
 	const sessionHooks = new Map<string, SessionHook>();
 	const toolHooks = new Map<string, ToolHook[]>();
@@ -87,6 +88,11 @@ async function harness(options: Options = {}) {
 		location: { directory: options.directory ?? state },
 		agent: { async get() { return { data: { model: { providerID: "openrouter", id: "openai/gpt-6-luna", variant: "high" } } }; } },
 		event: { async *subscribe() {} },
+		rpc: {
+			async register(_definition: unknown, handlers: { leadActivity: typeof leadActivity }) {
+				leadActivity = handlers.leadActivity;
+			},
+		},
 		storage: {
 			async scan({ prefix }: { prefix: string }) { return { entries: [...(active ? (options.entries ?? entries).filter((entry) => !removed.includes(`pr/${entry.pr.owner}/${entry.pr.repo}/${entry.pr.number}`)).map((entry) => ({ key: `pr/${entry.pr.repo}`, value: entry })) : []), ...[...stored].map(([key, value]) => ({ key, value }))].filter((entry) => entry.key.startsWith(prefix)) }; },
 			async get(key: string) { return stored.get(key); },
@@ -145,6 +151,7 @@ async function harness(options: Options = {}) {
 	await Promise.resolve();
 	active = true;
 	return {
+		leadActivity,
 		toolDescription(name: string) { return tools.get(name)?.description; },
 		addAdvisor(id: string) { sessions.push({ id, title: id, agent: "pr-advisor", parentID: "doc", time: { created: Date.now() }, location: { directory: options.sessionDirectory ?? state } }); },
 		addPlanner() { sessions.push({ id: "planner", title: "planner", agent: "pr-planner", parentID: "doc", time: { created: Date.now() }, location: { directory: state } }); },
@@ -183,6 +190,30 @@ async function harness(options: Options = {}) {
 		async settled() { expect(await until(() => stored.get("last-poll") !== lastPoll)).toBe(true); },
 	};
 }
+
+test("lead activity follows the direct parent, including nested agents and merged cleanup", async () => {
+	const cleanup = { ...entries[0]!, sessionID: "cleanup", pr: { ...entries[0]!.pr, number: 3, title: "Clean up" } };
+	const app = await harness({
+		stored: new Map([["route/cleanup", cleanup]]),
+		children: [
+			{ id: "writer", parentID: "helper", created: 0, updated: 0 },
+			{ id: "cleanup", parentID: "", agent: "pr-lead", created: 0, updated: 0 },
+			{ id: "native-worker", parentID: "socket", created: 0, updated: 0 },
+		],
+	});
+	const activeSessionIDs = ["doc", "writer", "core", "cleanup", "native-worker", "missing"];
+	try {
+		expect(await app.leadActivity({ parentID: "socket", activeSessionIDs })).toEqual({ leads: [
+			{ sessionID: "doc", label: "acme/docs#1", title: "fix: doc", activeSessionIDs: ["doc", "writer"] },
+			{ sessionID: "cleanup", label: "acme/docs#3", title: "Clean up", activeSessionIDs: ["cleanup"] },
+		] });
+		expect(await app.leadActivity({ parentID: "socket", activeSessionIDs: ["core"] })).toEqual({ leads: [] });
+		expect(await app.leadActivity({ parentID: "socket", activeSessionIDs: [] })).toEqual({ leads: [] });
+		expect(app.sent).toEqual([]);
+	} finally {
+		await app.cleanup?.();
+	}
+});
 
 test("registered status is campaign-scoped and labels origins", async () => {
 	const app = await harness();

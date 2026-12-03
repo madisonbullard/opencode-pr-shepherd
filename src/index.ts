@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
+import { Activity, type LeadActivity, type LeadActivityInput } from "./activity-rpc";
 import {
 	APPROVAL_SCOPES,
 	decodeGrants,
@@ -154,7 +155,10 @@ export default Plugin.define({
 		async function forget(pr: PullRequest, keepRoute = false) {
 			const entry = (await watching()).find((entry) => key(entry.pr) === key(pr));
 			// Terminal PRs still need a parent route for post-merge checks and cleanup blockers.
-			if (entry && keepRoute) await ctx.storage.set(`route/${entry.sessionID}`, entry);
+			if (entry) {
+				if (keepRoute) await ctx.storage.set(`route/${entry.sessionID}`, entry);
+				else await ctx.storage.remove(`route/${entry.sessionID}`);
+			}
 			await ctx.storage.remove(`${TRACKED}${key(pr)}`);
 			await ctx.storage.remove(`closed/${key(pr)}`);
 			await ctx.storage.remove(`cursor/${key(pr)}`);
@@ -165,6 +169,29 @@ export default Plugin.define({
 			await ctx.storage.remove(`review-recovery/${key(pr)}`);
 			await ctx.storage.remove(`approval/pr/${key(pr)}`);
 		}
+
+		await ctx.rpc.register(Activity, {
+			async leadActivity(input) {
+				const { parentID, activeSessionIDs } = input as LeadActivityInput;
+				if (!activeSessionIDs.length) return { leads: [] };
+				const entries = new Map((await watching()).map((entry) => [entry.sessionID, entry]));
+				const route = routing([], (sessionID) => ctx.session.get({ sessionID }));
+				const roots = await Promise.all(activeSessionIDs.map((id) => route.root(id).catch(() => undefined)));
+				const activeByLead = new Map<string, string[]>();
+				for (const [index, session] of roots.entries()) {
+					if (!session || session.id === parentID) continue;
+					const active = activeByLead.get(session.id) ?? [];
+					active.push(activeSessionIDs[index]!);
+					activeByLead.set(session.id, active);
+				}
+				const leads = await Promise.all([...activeByLead].map(async ([sessionID, activeSessionIDs]): Promise<LeadActivity | undefined> => {
+					const entry = entries.get(sessionID) ?? decodeTracked(await ctx.storage.get(`route/${sessionID}`));
+					if (entry?.origin !== parentID) return;
+					return { sessionID, label: label(entry.pr), title: entry.pr.title, activeSessionIDs };
+				}));
+				return { leads: leads.filter((lead) => lead !== undefined) };
+			},
+		});
 
 		async function recordUserTurn(turn: VerifiedTurn) {
 			await ctx.storage.set(`user-turn/${turn.sessionID}/${turn.messageID}`, turn);

@@ -22,7 +22,7 @@ matter to your work. See "Features and settings".
 
 ```sh
 git clone https://github.com/madisonbullard/opencode-pr-shepherd ~/src/opencode-pr-shepherd
-cd ~/src/opencode-pr-shepherd && bun install
+cd ~/src/opencode-pr-shepherd && bun install && bun run build
 ln -s ~/src/opencode-pr-shepherd/agents/pr-lead.md ~/.config/opencode/agents/pr-lead.md
 ln -s ~/src/opencode-pr-shepherd/agents/pr-planner.md ~/.config/opencode/agents/pr-planner.md
 ln -s ~/src/opencode-pr-shepherd/agents/pr-advisor.md ~/.config/opencode/agents/pr-advisor.md
@@ -290,6 +290,12 @@ call fails, it does not track or wake the lead. It reports the error to the call
 Archived is a display state, not proof that work is done. Leads stay archived
 while handling CI, reviews, decisions, and cleanup. GitHub digests and parent
 messages still wake them. This change does not bulk-archive existing sessions.
+
+On OpenCode Desktop 2.4.4, a parent session shows **PR leads active** above the
+composer while its leads or their agents are running. Click the badge to open a
+lead session. It works with existing archived leads and disappears when their
+work goes idle. Run `bun run build` again after updating a local checkout to
+refresh the Desktop bundle.
 
 ## Prompts and context
 
