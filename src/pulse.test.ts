@@ -237,20 +237,29 @@ test("digest names the PR, lists items, and stays short", () => {
 
 group("pr-lead.md", () => {
 	const read = () => Bun.file(new URL("../agents/pr-lead.md", import.meta.url)).text();
-	test("is the single, compact source of lead rules", async () => {
+	test("keeps the executor compact and sends judgment to its persistent planner", async () => {
 		const text = await read();
-		expect(text.split(/\s+/).length).toBeLessThan(2100);
+		expect(text.split(/\s+/).length).toBeLessThan(850);
 		for (const rule of [
-			"shepherd.tell_origin", "Never ask the user for input", "answer them here", "not the user's approval",
+			"gpt-6-luna#high", "pr-planner", "Do not plan", "shepherd.work_status", "shepherd.work_stop",
+			"next.code", "sessionID", "Never set a model override", "empty batch", "Never wait or poll",
+			"Never ask the user for input", 'kind: "blocker"', "shepherd.approve", "Leave this session archived",
+		]) expect(text).toContain(rule);
+		expect(text).not.toContain("resource: general");
+		const planner = await Bun.file(new URL("../agents/pr-planner.md", import.meta.url)).text();
+		expect(planner.split(/\s+/).length).toBeLessThan(2700);
+		for (const rule of [
+			"shepherd.tell_origin", "Never ask the user for input", "not the user's approval",
 			"Do not send progress", "end your turn without a message", "Never wait or poll",
 			MARKER, "rate limiting", "Its existing findings, required checks, and human approvals still apply",
 			"shepherd.review_plan", "3–5", "new round", "The user must explicitly approve", "A draft never gets reviewers",
 			"--match-head-commit", "reports MERGED", "force: false", "Leave it archived", "Never delete a session or archive another one",
 			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", "shepherd.review_detail", "shepherd.approve", "shepherd.ready", "shepherd.merge", 'kind: "outcome"', "parent linked worktree",
-		]) expect(text).toContain(rule);
+		]) expect(planner).toContain(rule);
+		for (const rule of ["gemini-4-neon#high", "shepherd.work_plan", "up to 12", "expected result", "stop condition", "empty batch", "not user approval"]) expect(planner).toContain(rule);
 	});
 	test("removes every worktree and Rift the PR created and drops retired channels", async () => {
-		const text = await read();
+		const text = await Bun.file(new URL("../agents/pr-planner.md", import.meta.url)).text();
 		expect(text).toContain("each worktree and Rift that this PR created");
 		for (const stale of ["Preserve legacy Rift", "Inbox", "shepherd.ask", "guided review", "native form"]) expect(text).not.toContain(stale);
 	});

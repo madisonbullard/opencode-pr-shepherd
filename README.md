@@ -2,9 +2,10 @@
 
 An [OpenCode](https://opencode.ai) plugin that gives each pull request its own
 `pr-lead` agent session. The plugin watches GitHub and wakes the lead only for
-material changes. The lead handles CI, bot and human reviews, an independent
-advisor panel, merge, and cleanup. The session that opened the PR stays the
-parent agent and handles all contact with the user.
+material changes. A cheaper lead executes exact batches from one persistent
+strong planner. The planner owns CI diagnosis, fixes, review decisions, and
+final advisor synthesis. The session that opened the PR stays the parent agent
+and handles all contact with the user.
 
 ## Requirements
 
@@ -19,6 +20,7 @@ parent agent and handles all contact with the user.
 git clone https://github.com/madisonbullard/opencode-pr-shepherd ~/src/opencode-pr-shepherd
 cd ~/src/opencode-pr-shepherd && bun install
 ln -s ~/src/opencode-pr-shepherd/agents/pr-lead.md ~/.config/opencode/agents/pr-lead.md
+ln -s ~/src/opencode-pr-shepherd/agents/pr-planner.md ~/.config/opencode/agents/pr-planner.md
 ln -s ~/src/opencode-pr-shepherd/agents/pr-advisor.md ~/.config/opencode/agents/pr-advisor.md
 ```
 
@@ -28,11 +30,13 @@ models in the same file if you want models other than your default:
 
 ```jsonc
 {
-	"plugin": [
-		{ "package": "~/src/opencode-pr-shepherd", "options": { "owner": "Ada" } }
+	"$schema": "https://opencode.ai/config.json",
+	"plugins": [
+		{ "package": "/absolute/path/to/opencode-pr-shepherd", "options": { "owner": "Ada" } }
 	],
 	"agents": {
 		"pr-lead": { "model": "<provider>/<model>" },
+		"pr-planner": { "model": "<provider>/<strong-model>" },
 		"pr-advisor": { "model": "<provider>/<model>" }
 	}
 }
@@ -40,6 +44,63 @@ models in the same file if you want models other than your default:
 
 The plugin tells top-level sessions how to work with the shepherd, so you do
 not need shepherd rules in your global `AGENTS.md`.
+
+## Cheaper execution, strong planning
+
+The supplied lead uses **GPT-6 Luna, high reasoning**. Its persistent
+`pr-planner` uses **Gemini 4 Neon, high reasoning**. Configure both under `agents`
+to use other models. Review advisors keep their own model configuration.
+New lead sessions explicitly select the configured lead model instead of
+inheriting the origin's model.
+
+The split is more than a prompt:
+
+- `shepherd.work_status` is a direct tool, available without Code Mode. It
+  returns the planner session ID, phase, next exact action, and last receipt.
+  The planner sees all receipts from the last batch; the executor sees only
+  the last one. Large results are capped and marked as truncated.
+- Only a direct, non-forked `pr-planner` child can call `work_plan`, create
+  a panel with `review_plan`, or synthesize it with `review_finish`. The
+  first planner binds to the lead. Later tasks must resume that session.
+  A missing session permits replacement; lookup errors do not.
+- A work plan holds a goal and at most 12 ordered actions. Each action gives
+  a tool ID, exact JSON input, expected result, and stop condition. For Code
+  Mode tools it also gives a static tool path. The plugin builds a one-call
+  transport script; the executor cannot add arbitrary code or HTTP requests.
+- The tool hook reserves the exact next action before it runs. A missing
+  receipt blocks retries. Tool errors and nonzero or unknown shell exits stop
+  the batch. The executor calls `work_stop` for a semantic mismatch; the
+  plugin cannot decide whether natural-language output meets an expectation.
+- Plans expire after 30 minutes. Changes to the head, base, PR state, lead
+  directory, saved panel, approvals, parent instructions, or observed material
+  events require fresh planning. Unknown GitHub freshness blocks execution.
+- The lead is the only source writer and applies the planner's literal patches.
+  No generic worker can replace the planner or become a second writer. The
+  plugin blocks write steps while direct advisors run. Advisors remain fresh,
+  independent lead children and submit their own reports as before.
+- Read tools, planner handoffs, stopping, and factual blocker messages remain
+  available without a plan. A saved empty batch means wait for an event, not
+  repeatedly call the planner. A plan never grants user approval.
+
+This is a workflow guard, not a security sandbox. The planner is trusted,
+Code Mode tool calls still use normal hooks, and shell commands still depend on
+the host and its permissions. The planner has no edit or child-agent permission;
+its shell guard permits only a small set of read commands.
+
+Use an absolute local package path. A `~` package spec can enter the npm cache
+instead of loading as a local plugin, which can leave old code active.
+
+New handoffs enable planned execution before the first task. An existing lead
+enters planned mode on its next model request, or when it first calls
+`work_status`; there is no bulk wake or restart.
+Existing sessions keep their selected model. Change that model explicitly if
+you also want them to use the cheaper executor. Legacy panels remain valid:
+switching roles alone does not create a new review round.
+
+Lower lead cost is not proof of lower total cost. Before expanding use, compare
+total billed usage per completed PR, elapsed time, failed actions, repeated panel
+rounds, and user interventions. Include planner, advisor, cache, and reasoning
+usage. No dollar savings or quality parity are assumed.
 
 ## Archived background sessions
 
@@ -54,9 +115,10 @@ messages still wake them. This change does not bulk-archive existing sessions.
 
 ## Prompts and context
 
-`agents/pr-lead.md` is the only source of lead rules. `agents/pr-advisor.md`
-holds the advisor rules. The plugin adds no rule text to the system context of
-leads or advisors. Top-level sessions that are not leads get short origin rules:
+`agents/pr-lead.md` holds the compact execution rules. `agents/pr-planner.md`
+holds lifecycle decisions and `agents/pr-advisor.md` holds independent review
+rules. The plugin adds no lifecycle rule text to their system context.
+Top-level sessions that are not leads get short origin rules:
 open PRs as drafts, stay the parent, relay the lead's decisions, and treat agent
 messages as not approval. Subagents never get them. The only line injected into
 a lead's own subagents is: "You work for a PR lead. Return results to it. Never
@@ -176,7 +238,7 @@ the lead handles it normally. It does not poll for a reset or ask for a waiver.
 ## Independent advisor panels
 
 Every tracked PR needs a panel before its first review brief, ready transition,
-human reviewer request, or merge. The PR lead chooses the domains and splits
+human reviewer request, or merge. In planned mode, the planner chooses the domains and splits
 them across fresh `pr-advisor` subagents. There are no fixed reviewer roles.
 The normal starting point is **3–5 independent advisors**, each with a focused
 bundle of related domains. Do not default to two generalists dividing the
@@ -185,7 +247,7 @@ bundles. Add advisors for wider scope, high risk, or a useful second view of
 a critical contract.
 
 Two advisors remain valid for a small, low-risk change when two distinct views
-are enough. The lead chooses the count and grouping and records a short reason
+are enough. The planner chooses the count and grouping and records a short reason
 for exceptions in the optional plan `rationale`. This is guidance, not a new
 approval step or headcount gate. Existing two-advisor rounds stay valid; do not
 restart a panel only to change its size. Roles are not fixed, and domains can
@@ -198,7 +260,7 @@ The workflow is:
    compatibility, prior art, simplicity, consistency, security, failure
    recovery, tests, evidence, and scope. The security and recovery baseline
    includes a risk check; select deeper related domains when it finds risk.
-2. The lead calls `shepherd.review_plan` with a neutral requirements brief,
+2. The planner calls `shepherd.review_plan` with a neutral requirements brief,
    advisor IDs, domain lists, and focus. It must assign or give an exclusion
    reason for every non-baseline domain. A domain with missing evidence is
    not "not applicable." The tool pins the round to GitHub's full head and base
@@ -211,7 +273,7 @@ The workflow is:
    It records the session's assignment binding, but changes no PR or report.
    It needs no GitHub access. Submission saves locally checked evidence; the
    lead and action gates still check current revision freshness.
-   Advisors must not call lead-only `review_status`.
+   Advisors must not call lead/planner `review_status`.
    They do not see the lead's verdict or other reports. The lead must not edit
    the workspace while they run.
 4. Each advisor calls `shepherd.review_submit` itself. It submits explicit
@@ -223,12 +285,12 @@ The workflow is:
 5. `shepherd.review_status` returns versioned JSON text, including full saved
    reports and prompts for missing assignments. Parse once with `JSON.parse`;
    do not recover data by splitting Markdown. Advisors cannot read these reports.
-6. The lead validates findings and fixes real defects with red-green tests.
+6. The planner validates findings and gives the lead exact fixes with red-green tests.
    Any head or base commit change requires a new round and fresh advisors.
    This deliberately uses full new rounds, not automatic carry-forward of
    apparently unaffected reports. A failed advisor can be replaced in a new
    round. Old rounds remain saved.
-7. The lead calls `shepherd.review_finish` with the final scorecard, confidence,
+7. The planner calls `shepherd.review_finish` with the final scorecard, confidence,
    recommendation (`merge`, `revise`, or `abstain`), summary, disagreements,
    and finding decisions. For a merge recommendation, every advisor must have
    reported, every selected domain must have been assessed, and all five final

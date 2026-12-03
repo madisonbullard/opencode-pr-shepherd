@@ -44,6 +44,7 @@ import { serial } from "./lock";
 import { baseline, decodeCursor, digest, mergeCommand, mergeProblems, prTarget, readyCommand, reviewerCommand, step, type Cursor } from "./pulse";
 import { agentMessage, directSessionWrite, inboxCommand, INBOX_BLOCKED, routing } from "./routing";
 import { reviews } from "./reviews";
+import { planning, planningRevision } from "./planning";
 
 // The pulse runs only in the plugin instance of this folder. OpenCode keeps one instance for
 // each folder, so this instance is the only poller and the only writer of cursors.
@@ -54,6 +55,7 @@ const STALE_MS = 3 * POLL_MS;
 const PULSE_SOURCE = "pr-shepherd";
 const LEAD = "pr-lead";
 const ADVISOR = "pr-advisor";
+const PLANNER = "pr-planner";
 const SUBAGENT_RULE = "You work for a PR lead. Return results to it. Never ask the user.";
 const originRules = (user: string) => `## Pull requests
 
@@ -201,6 +203,8 @@ export default Plugin.define({
 		}
 
 		async function sendAttestedApproval(to: string, from: string, campaignID: string, grant: ApprovalGrant, prLabel?: string) {
+			const entry = await ownedFor(to);
+			if (entry && entry.sessionID === to) await execution.invalidate(entry);
 			await ctx.session.synthetic({
 				sessionID: to,
 				text: formatAttestedApproval(grant, user, prLabel),
@@ -230,7 +234,14 @@ export default Plugin.define({
 			return await trackedFor(sessionID) ?? decodeTracked(await ctx.storage.get(`route/${await root(sessionID)}`));
 		}
 
-		const panel = await reviews(ctx, ownedFor);
+		const execution = await planning(ctx, ownedFor, {
+			revision: planningRevision,
+			async active() { return Object.keys(await activeSessions()); },
+		});
+		const panel = await reviews(ctx, ownedFor, undefined, {
+			enabled: execution.enabled,
+			assertPlanner: execution.assertPlanner,
+		});
 
 		async function routes() {
 			const active = await tracked();
@@ -241,6 +252,8 @@ export default Plugin.define({
 		async function sendAgent(from: string, to: string, text: string) {
 			const { sender, campaignID } = await (await routes()).assertRoute(from, to);
 			await markSyntheticToOrigin(to);
+			const entry = await ownedFor(to);
+			if (entry && entry.sessionID === to) await execution.invalidate(entry);
 			await ctx.session.synthetic({
 				sessionID: to,
 				...agentMessage(sender, campaignID, text, user),
@@ -307,13 +320,15 @@ export default Plugin.define({
 				if (!snapshot) throw new Error(`GitHub returned no data for ${label(pr)}`);
 				await ctx.storage.set(`cursor/${key(pr)}`, baseline(snapshot));
 			}
-			await ctx.storage.set(`${TRACKED}${key(pr)}`, {
+			const entry: Tracked = {
 				pr,
 				sessionID,
 				origin: origin ?? previous?.origin ?? null,
 				trackedAt: previous?.trackedAt ?? new Date().toISOString(),
 				...(worktree ?? previous?.worktree ? { worktree: worktree ?? previous?.worktree } : {}),
-			});
+			};
+			await ctx.storage.set(`${TRACKED}${key(pr)}`, entry);
+			if (!previous) await execution.enable(entry);
 			await ctx.storage.remove(`closed/${key(pr)}`);
 			// The PR is tracked now. A poller that cannot start must not undo the takeover.
 			if (!coordinator) await ensurePoller(signal).catch((error) => report("could not wake the poller", error));
@@ -359,9 +374,11 @@ export default Plugin.define({
 			]).finally(() => {
 				if (summaryTimer) clearTimeout(summaryTimer);
 			});
+			const profile = await ctx.agent.get({ agentID: LEAD, location: { directory: cwd } });
 			const lead = await ctx.session.create({
 				title: `PR ${label(pr)}: ${pr.title}`,
 				agent: LEAD,
+				model: profile.data.model,
 				location: { directory: cwd },
 			});
 			// Create has no archive field in OpenCode V2. Archive before tracking or waking the lead.
@@ -807,6 +824,11 @@ export default Plugin.define({
 
 		await ctx.session.hook("prompt", async (event) => {
 			const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
+			if (session?.agent === LEAD) {
+				const entry = await ownedFor(session.id);
+				if (entry) await execution.invalidate(entry);
+				return;
+			}
 			if (!session || session.parentID || session.agent === LEAD || session.agent === ADVISOR) return;
 			const quote = extractPromptText(event.prompt);
 			if (!quote) return;
@@ -910,21 +932,34 @@ export default Plugin.define({
 			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_review_detail", "shepherd_approve", "shepherd_ready", "shepherd_merge"].includes(event.tool)) throw new ToolError({ message: "Advisors report only to their PR lead with shepherd.review_submit." });
 			if (event.tool === "shepherd_approve" && (event.agent === LEAD || await ownedFor(event.sessionID))) throw new ToolError({ message: "Only a top-level non-lead parent session can record user approvals." });
 			if (event.tool === "shepherd_ask" || (event.tool === "question" && (event.agent === LEAD || event.agent === ADVISOR || await ownedFor(event.sessionID)))) throw new ToolError({ message: "Do not ask the user. Send the question to the parent with shepherd.tell_origin." });
+			try { await execution.before(event); }
+			catch (error) { throw new ToolError({ message: error instanceof Error ? error.message : String(error) }); }
 			const command = event.tool === "shell" && typeof event.input === "object" && event.input !== null && "command" in event.input ? event.input.command : undefined;
 			if (event.tool !== INBOX_TOOL && !(typeof command === "string" && inboxCommand(command))) return;
 			throw new ToolError({ message: INBOX_BLOCKED });
 		});
+		await ctx.tool.hook("execute.after", (event) => execution.after(event));
 
-		// pr-lead.md and pr-advisor.md hold the lead and advisor rules. Top-level origins get the short
-		// origin rules, and the lead's own subagents get one line.
+		// Agent files hold each role's rules. Origins get short routing rules;
+		// the lead's own children get one line.
 		async function channelContext(event: SessionContext) {
 			delete event.tools[INBOX_TOOL];
-			if (owner && (event.agent === LEAD || event.agent === ADVISOR)) event.system.push({ type: "text", text: `The user is ${owner}.` });
+			if (owner && [LEAD, ADVISOR, PLANNER].includes(event.agent)) event.system.push({ type: "text", text: `The user is ${owner}.` });
 			if (event.agent === ADVISOR) {
 				delete event.tools.question;
-				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_review_detail", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_approve", "shepherd_ready", "shepherd_merge"]) delete event.tools[name];
+				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_review_detail", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_approve", "shepherd_ready", "shepherd_merge", "shepherd_work_plan", "shepherd_work_status", "shepherd_work_stop"]) delete event.tools[name];
 			}
 			const owned = await ownedFor(event.sessionID);
+			if (owned?.sessionID === event.sessionID && event.agent === LEAD && !await execution.enabled(owned)) await execution.enable(owned);
+			if (event.agent === PLANNER) {
+				for (const name of ["question", "subagent", "patch", "edit", "write", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_approve", "shepherd_ready", "shepherd_merge", "shepherd_review_submit", "shepherd_review_assignment", "shepherd_work_stop"]) delete event.tools[name];
+			} else {
+				delete event.tools.shepherd_work_plan;
+				if (owned && event.sessionID === owned.sessionID && await execution.enabled(owned)) {
+					delete event.tools.shepherd_review_plan;
+					delete event.tools.shepherd_review_finish;
+				}
+			}
 			if (event.agent !== LEAD && !owned) {
 				if (event.agent === ADVISOR) return;
 				delete event.tools.shepherd_ready;
@@ -1178,6 +1213,7 @@ export default Plugin.define({
 				return;
 			}
 			const result = step(cursor, snapshot, Date.now());
+			if (JSON.stringify(result.deliver) !== JSON.stringify(cursor.pending)) await execution.invalidate(entry);
 			const next = await deliver(entry, { ...result.cursor, pending: result.deliver });
 			if (snapshot.state === "OPEN") {
 				if (await ctx.storage.get(`closed/${prKey}`)) {
