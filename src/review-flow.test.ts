@@ -21,7 +21,7 @@ const finding = (extra: object = {}) => ({ path: "src/a.ts", line: 2, severity: 
 
 type Handler = (command: string, args: readonly string[]) => string | undefined;
 
-function setup(options: { nodes?: object[]; settings?: object; handler?: Handler; busy?: boolean; gone?: Set<string>; reviewed?: string; noInterrupt?: boolean } = {}) {
+function setup(options: { nodes?: object[]; settings?: object; handler?: Handler; busy?: boolean; gone?: Set<string>; reviewed?: string; noInterrupt?: boolean; denyPermission?: boolean } = {}) {
 	const home = mkdtempSync(join(root, "home-"));
 	const stored = new Map<string, unknown>();
 	const calls: string[] = [];
@@ -30,6 +30,7 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 	const removed: string[] = [];
 	const sent: { sessionID: string; text: string }[] = [];
 	const interrupted: string[] = [];
+	const asserted: string[] = [];
 	const sessions = new Map<string, { id: string; agent: string; parentID?: string }>();
 	const state = { head: sha("a"), prState: "OPEN", nodes: options.nodes ?? [pr(1)], reviews: "[[]]", rejectComments: false, archiveFails: false, busy: options.busy ?? false };
 	const run = async (command: string, args: readonly string[]) => {
@@ -38,7 +39,7 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 		const custom = options.handler?.(command, args);
 		if (custom !== undefined) return custom;
 		if (line.includes("graphql")) return search(state.nodes);
-		if (line.startsWith("gh pr view")) return JSON.stringify({ state: state.prState, headRefOid: state.head, isDraft: false });
+		if (line.startsWith("gh pr view")) return JSON.stringify({ url: args[2], title: `PR ${args[2].split("/").pop()}`, state: state.prState, headRefOid: state.head, baseRefOid: sha("b") });
 		if (line.includes("/files")) return JSON.stringify([[{ filename: "src/a.ts", patch: "@@ -1,2 +1,3 @@\n a\n+b\n c" }, { filename: "src/b.ts" }]]);
 		if (line.includes("/reviews") && !args.includes("POST")) return state.reviews;
 		if (args.includes("POST")) {
@@ -51,6 +52,7 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 		return "";
 	};
 	const ctx = {
+		permission: { async assert({ action }: { action: string }) { asserted.push(action); if (options.denyPermission) throw new Error("Permission denied"); } },
 		storage: {
 			async get(name: string) { return stored.get(name); },
 			async set(name: string, value: unknown) { stored.set(name, value); },
@@ -84,8 +86,10 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 		busy: async () => state.busy, signal: new AbortController().signal,
 	});
 	const execute = (input: object, sessionID: string) => flow.tool.execute(input, { sessionID, signal: AbortSignal.timeout(2000) } as Parameters<typeof flow.tool.execute>[1]);
+	const executeStart = (input: object, sessionID = "owner") => flow.startTool.execute(input, { sessionID, agent: sessions.get(sessionID)?.agent, messageID: "msg", id: "call", signal: AbortSignal.timeout(2000) } as Parameters<typeof flow.startTool.execute>[1]);
+	sessions.set("owner", { id: "owner", agent: "build" });
 	const child = (id: string, agent: string, parentID = "ses_1") => sessions.set(id, { id, agent, parentID });
-	return { flow, state, stored, calls, payloads, created, removed, sent, interrupted, errors, home, execute, child, sessions };
+	return { flow, executeStart, state, stored, calls, payloads, created, removed, sent, interrupted, asserted, errors, home, execute, child, sessions };
 }
 
 test("a pulse starts one review for the oldest request, in a new worktree, with an archived reviewer session", async () => {
@@ -245,6 +249,87 @@ test("when the SDK cannot stop a session, the review is still marked failed and 
 	expect(app.calls.some((call) => call.includes("worktree remove --force"))).toBe(true);
 });
 
+const url = (number: number) => `https://github.com/acme/core/pull/${number}`;
+const task = (app: ReturnType<typeof setup>) => app.sent.at(-1)!.text;
+
+test("the start tool starts a review now for any owner, even with no request, and returns the session", async () => {
+	const app = setup({ nodes: [], settings: { orgs: ["other"] } });
+	const result = await app.executeStart({ pr: url(5) });
+	expect(result.content).toContain("Started review session ses_1");
+	expect(result.content).toContain("posts one review");
+	expect(app.asserted).toEqual(["shepherd.review_request_start"]);
+	expect(app.created[0]).toMatchObject({ agent: "pr-reviewer", title: "Review acme/core#5: PR 5" });
+	expect(decodeState(app.stored.get(key(5)))?.running).toMatchObject({ session: "ses_1", run: { dryRun: false } });
+	expect(task(app)).toContain("Dry run: no");
+	// The search never lists it, so a later pulse leaves the running review alone.
+	await app.flow.pulse();
+	expect(app.created).toHaveLength(1);
+});
+
+test("dryRun true forces a dry run and names the report; a configured dry run cannot be turned off", async () => {
+	const app = setup({ nodes: [] });
+	const result = await app.executeStart({ pr: url(5), dryRun: true });
+	expect(result.content).toContain(join(app.home, "review-requests", `acme-core-5-${sha("a")}.md`));
+	expect(task(app)).toContain("Dry run: yes");
+	const configured = setup({ nodes: [], settings: { dryRun: true } });
+	await configured.executeStart({ pr: url(5), dryRun: false });
+	expect(task(configured)).toContain("Dry run: yes");
+});
+
+test("full ignores the last reviewed head; a head that is already reviewed is reviewed again in full and can post", async () => {
+	const app = setup({ nodes: [] });
+	app.stored.set(key(1), { requestedAt: 1, reviewed: sha("c") });
+	await app.executeStart({ pr: url(1) });
+	expect(task(app)).toContain(`Last reviewed head: ${sha("c")}`);
+	const full = setup({ nodes: [] });
+	full.stored.set(key(1), { requestedAt: 1, reviewed: sha("c") });
+	await full.executeStart({ pr: url(1), full: true });
+	expect(task(full)).toContain("Last reviewed head: none");
+	const again = setup({ nodes: [] });
+	again.stored.set(key(1), { requestedAt: 1, reviewed: sha("a") });
+	await again.executeStart({ pr: url(1) });
+	expect(task(again)).toContain("Last reviewed head: none");
+	again.state.busy = true;
+	await again.execute(review(), "ses_1");
+	expect(again.payloads).toHaveLength(1);
+});
+
+test("one review runs for each PR: a second start is refused, and the poller and the tool cannot both start", async () => {
+	const app = setup({ nodes: [pr(1)] });
+	await app.executeStart({ pr: url(1) });
+	await expect(app.executeStart({ pr: url(1) })).rejects.toThrow("already running in session ses_1");
+	const race = setup({ nodes: [pr(1)] });
+	await Promise.allSettled([race.executeStart({ pr: url(1) }), race.flow.pulse()]);
+	expect(race.created).toHaveLength(1);
+});
+
+test("only the owner's normal top-level chat can start a review, for an open PR and with permission", async () => {
+	const app = setup({ nodes: [] });
+	for (const agent of ["pr-lead", "pr-planner", "pr-advisor", "assistant", "pr-reviewer", "pr-review-finder", "pr-review-skeptic", "pr-review-writer"]) {
+		app.sessions.set(agent, { id: agent, agent });
+		await expect(app.executeStart({ pr: url(1) }, agent)).rejects.toThrow("normal top-level session");
+	}
+	app.sessions.set("sub", { id: "sub", agent: "build", parentID: "owner" });
+	await expect(app.executeStart({ pr: url(1) }, "sub")).rejects.toThrow("normal top-level session");
+	await expect(app.executeStart({ pr: "12" })).rejects.toThrow("full pull request URL");
+	await expect(app.executeStart({ pr: url(1), dryRun: "yes" })).rejects.toThrow("true or false");
+	app.state.prState = "MERGED";
+	await expect(app.executeStart({ pr: url(1) })).rejects.toThrow("not open");
+	expect(app.created).toHaveLength(0);
+	const denied = setup({ nodes: [], denyPermission: true });
+	await expect(denied.executeStart({ pr: url(1) })).rejects.toThrow("Permission denied");
+	expect(denied.created).toHaveLength(0);
+});
+
+test("a failed forced start records a failure and keeps the earlier reviewed head", async () => {
+	const app = setup({ nodes: [] });
+	app.state.archiveFails = true;
+	app.stored.set(key(1), { requestedAt: 1, reviewed: sha("a") });
+	await expect(app.executeStart({ pr: url(1) })).rejects.toThrow("archive failed");
+	expect(decodeState(app.stored.get(key(1)))).toMatchObject({ reviewed: sha("a"), failed: { head: sha("a"), count: 1 } });
+	expect(app.removed).toEqual(["ses_1"]);
+});
+
 async function started(options: Parameters<typeof setup>[0] = {}) {
 	const app = setup(options);
 	await app.flow.pulse();
@@ -311,7 +396,7 @@ test("a retry after a lost reply does not post twice: the head marker is found o
 	const app = await started();
 	app.state.reviews = JSON.stringify([[{ body: `Earlier.\n<!-- pr-shepherd-review:${sha("a")} -->` }]]);
 	const result = await app.execute(review([finding()]), "ses_1");
-	expect(result.content).toContain("REQUEST_CHANGES");
+	expect(result.content).toContain("already on GitHub");
 	expect(app.payloads).toHaveLength(0);
 	expect(decodeState(app.stored.get(key(1)))?.reviewed).toBe(sha("a"));
 });

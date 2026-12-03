@@ -4,12 +4,13 @@ import type { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
 import { emitAssistantEvent } from "./assistant-events";
-import { label } from "./core";
+import { AUTOMATED } from "./assistant";
+import { isPullRequestURL, label, parsePullRequest } from "./core";
 import { serial } from "./lock";
 import { loadRules } from "./review-policy";
 import {
 	afterEnd, clonePath, failure, decodeState, inOrgs, MARKER, parseReview, parseSearch, pick, prKey, renderReport, renderReview, REVIEW_AGENTS, REVIEWER,
-	reviewerWrite, reviewTask, reportPath, RULES, searchQuery, SESSION, settle, STATE, diffLines, worktreePath,
+	reviewerWrite, reviewTask, reportPath, searchQuery, SESSION, settle, STATE, diffLines, wantsReview, worktreePath,
 	type Candidate, type Review, type Run, type State,
 } from "./review-requests";
 import type { ReviewSettings } from "./settings";
@@ -107,8 +108,11 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		await update(running.run, (state) => state && afterEnd(state, outcome));
 	}
 
-	async function start(candidate: Candidate, state: State) {
-		const run: Run = { ...candidate, ...(state.reviewed ? { last: state.reviewed } : {}), dryRun: cfg.dryRun };
+	type Options = { dryRun: boolean; full: boolean };
+	async function start(candidate: Candidate, state: State, options: Options): Promise<string> {
+		// An already reviewed head has no new range, so a repeat review covers the whole PR.
+		const last = !options.full && state.reviewed && state.reviewed !== candidate.head ? state.reviewed : undefined;
+		const run: Run = { ...candidate, ...(last ? { last } : {}), dryRun: options.dryRun };
 		let tree: string | undefined;
 		let sessionID: string | undefined;
 		try {
@@ -120,11 +124,13 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 			// OpenCode V2 has no archive field in its create call. Use the authenticated API command.
 			await deps.run("opencode", ["api", "patch", `/api/session/${session.id}`, "--data", JSON.stringify({ archived: true })], home, within(30_000));
 			await ctx.storage.set(`${SESSION}${session.id}`, { run, rules: loadRules(cfg.policyDir, run.repo, changed) });
-			await update(run, (current) => ({ ...(current ?? state), running: { session: session.id, at: Date.now(), worktree: tree!, run } }));
+			// The post tool refuses a head that is already recorded as reviewed, so a repeat review clears it first.
+			await update(run, (current) => ({ ...(current ?? state), ...(state.reviewed === run.head ? { reviewed: undefined } : {}), running: { session: session.id, at: Date.now(), worktree: tree!, run } }));
 			await ctx.session.synthetic({
 				sessionID: session.id, text: reviewTask(run, cfg.policyDir), delivery: "queue", resume: true,
 				metadata: { source: "pr-shepherd-review", authority: "observation" },
 			});
+			return session.id;
 		} catch (error) {
 			if (sessionID) {
 				await ctx.session.remove?.({ sessionID }).catch(() => {});
@@ -133,11 +139,23 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 			if (tree) await cleanup(run, tree);
 			await update(run, (current) => {
 				const { running, ...rest } = current ?? state;
-				return failure(rest, run.head);
+				return failure({ ...rest, ...(state.reviewed ? { reviewed: state.reviewed } : {}) }, run.head);
 			});
 			throw error;
 		}
 	}
+
+	// Starts take turns, so the poller and the start tool cannot both start a review of one PR.
+	// Returns undefined when the poller finds the PR no longer wants a review. A forced start never skips.
+	const launch = (candidate: Candidate, options: Options & { force: boolean }) => serial("pr-shepherd:review-launch", async () => {
+		const state = (await load(candidate)) ?? { requestedAt: Date.now() };
+		if (state.running) {
+			if (options.force) throw new Error(`A review of ${label(candidate)} is already running in session ${state.running.session}. Wait for it to end.`);
+			return undefined;
+		}
+		if (!options.force && !wantsReview(candidate, state)) return undefined;
+		return start(candidate, state, options);
+	});
 
 	async function entries(): Promise<State[]> {
 		const found: State[] = [];
@@ -183,8 +201,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		for (let next = pick(candidates, states); next; next = pick(candidates.filter((item) => !tried.has(prKey(item))), states)) {
 			tried.add(prKey(next));
 			try {
-				await start(next, states.get(prKey(next)) ?? { requestedAt: now });
-				return;
+				if (await launch(next, { dryRun: cfg.dryRun, full: false, force: false })) return;
 			} catch (error) {
 				deps.report(`could not start the review of ${label(next)}`, error);
 			}
@@ -230,7 +247,9 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 						rmSync(file, { force: true });
 					}
 				}
-				result = `Posted a ${rendered.event} review on ${run.url} with ${rendered.comments.length} inline comments.`;
+				result = posted
+					? `A review of ${run.head.slice(0, 7)} is already on GitHub. It was not posted again.`
+					: `Posted a ${rendered.event} review on ${run.url} with ${rendered.comments.length} inline comments.`;
 			}
 			await update(run, (state) => ({ ...(state ?? { requestedAt: Date.now() }), reviewed: run.head }));
 			await emitAssistantEvent(ctx.storage, {
@@ -286,9 +305,42 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 
 	// Older tool snapshots and Code Mode calls reach this hook even after the context hook hides a tool.
 	function before(event: { agent: string; tool: string }) {
+		if (event.tool === "shepherd_review_request_start" && AUTOMATED.includes(event.agent)) throw new ToolError({ message: "Only the owner's normal session can start a review." });
 		if (!REVIEW_AGENTS.includes(event.agent)) return;
 		if (event.tool === "question" || (event.tool.startsWith("shepherd_") && !allowed(event.agent).includes(event.tool))) throw new ToolError({ message: "Review sessions do not ask the user and use only shepherd.review_request_post." });
 	}
+
+	const startTool: Tool = {
+		name: "review_request_start",
+		description: "Start a PR review now, even without a review request and for any owner. Returns the review session ID. Only from the owner's normal chat.",
+		input: {
+			type: "object",
+			properties: {
+				pr: { type: "string", description: "Full pull request URL" },
+				dryRun: { type: "boolean", description: "true: write a local report and post nothing. Default: the configured setting. A configured dry run cannot be turned off here." },
+				full: { type: "boolean", description: "true: review the whole PR, not only the commits since the last review" },
+			},
+			required: ["pr"], additionalProperties: false,
+		},
+		options: { namespace: "shepherd", codemode: true },
+		async execute(input, context) {
+			const raw: { pr?: unknown; dryRun?: unknown; full?: unknown } = typeof input === "object" && input !== null ? input : {};
+			if (typeof raw.pr !== "string" || !isPullRequestURL(raw.pr.trim())) throw new Error("pr must be a full pull request URL, such as https://github.com/owner/repo/pull/1");
+			for (const flag of [raw.dryRun, raw.full]) if (flag !== undefined && typeof flag !== "boolean") throw new Error("dryRun and full must be true or false");
+			const session = await ctx.session.get({ sessionID: context.sessionID });
+			if (session.parentID || AUTOMATED.includes(session.agent ?? "")) throw new Error("Only the owner's normal top-level session can start a review.");
+			const output = await gh(["pr", "view", raw.pr.trim(), "--json", "url,title,state,headRefOid,baseRefOid"]);
+			const view: { headRefOid?: unknown; baseRefOid?: unknown; state?: unknown } = JSON.parse(output);
+			const found = parsePullRequest(output);
+			if (view.state !== "OPEN" || typeof view.headRefOid !== "string" || typeof view.baseRefOid !== "string") throw new Error(`${label(found)} is not open. Only an open PR can be reviewed.`);
+			await ctx.permission.assert({ sessionID: context.sessionID, agent: context.agent, action: "shepherd.review_request_start", resources: [found.url], source: { type: "tool", messageID: context.messageID, id: context.id } });
+			const candidate: Candidate = { ...found, head: view.headRefOid, base: view.baseRefOid };
+			const dryRun = raw.dryRun === true || cfg.dryRun;
+			const id = await launch(candidate, { dryRun, full: raw.full === true, force: true });
+			if (!id) throw new Error(`Could not start a review of ${label(found)}.`);
+			return { content: `Started review session ${id} for ${label(found)} at ${candidate.head.slice(0, 7)}.${dryRun ? ` Dry run: the report will be written to ${reportPath(home, candidate)}. Nothing is posted.` : " It posts one review to GitHub when it finishes."}` };
+		},
+	};
 
 	// The review agents get no user questions or lifecycle tools. Each child sees only its own rules.
 	async function context(event: SessionContext): Promise<boolean> {
@@ -312,5 +364,5 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		return true;
 	}
 
-	return { pulse, tool, context, guard, before };
+	return { pulse, tool, startTool, context, guard, before };
 }

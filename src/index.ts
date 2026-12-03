@@ -44,7 +44,7 @@ import { serial } from "./lock";
 import { baseline, decodeCursor, digest, mergeCommand, mergeProblems, prTarget, readyCommand, reviewerCommand, step, type Cursor } from "./pulse";
 import { agentMessage, directSessionWrite, inboxCommand, INBOX_BLOCKED, routing } from "./routing";
 import { reviews } from "./reviews";
-import { ASSISTANT } from "./assistant";
+import { ASSISTANT, AUTOMATED } from "./assistant";
 import { emitAssistantEvent } from "./assistant-events";
 import { parseTell, tellSource, TELL_ASSISTANT_DESCRIPTION, TELL_ASSISTANT_INPUT } from "./assistant-tool";
 import { wireAssistant } from "./assistant-wire";
@@ -425,7 +425,10 @@ export default Plugin.define({
 				name: "shepherd",
 				description: "Track the pull request that the PR shepherd watches and wakes this session for",
 			});
-			if (review) all.add(review.tool);
+			if (review) {
+				all.add(review.tool);
+				all.add(review.startTool);
+			}
 			const editor = { add: (tool: Parameters<typeof all.add>[0]) => { if (leads) all.add(tool); } };
 			editor.add({
 				name: "track",
@@ -979,6 +982,7 @@ export default Plugin.define({
 		async function channelContext(event: SessionContext) {
 			delete event.tools[INBOX_TOOL];
 			if (![LEAD, PLANNER, ADVISOR, "pr-reviewer"].includes(event.agent)) delete event.tools.shepherd_tell_assistant;
+			if (AUTOMATED.includes(event.agent)) delete event.tools.shepherd_review_request_start;
 			if (assistantFeed && event.agent === ASSISTANT) {
 				for (const name of Object.keys(event.tools)) if (name.startsWith("shepherd_")) delete event.tools[name];
 				if (owner) event.system.push({ type: "text", text: `The user is ${owner}.` });

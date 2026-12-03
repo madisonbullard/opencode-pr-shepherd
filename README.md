@@ -118,6 +118,24 @@ For each review the plugin:
    PR URL, head, base, last reviewed commit, dry-run flag, and policy folder.
 3. Removes the worktree when the session ends, whether it posted or failed.
 
+### Start a review by hand
+
+`shepherd.review_request_start` starts the same review flow for one PR now. Use
+it from your normal chat session. PR leads, planners, advisors, reviewers, the
+assistant, and sub-sessions cannot call it. It works without a review request and
+for any owner, outside `reviewRequests.orgs` too. The PR must be open. The tool
+asks for permission first, like `shepherd.request_next_steps`.
+
+| Input    | Meaning |
+| -------- | ------- |
+| `pr`     | The full PR URL. |
+| `dryRun` | `true` forces a dry run. Without it, the configured `reviewRequests.dryRun` applies. `false` cannot turn off a configured dry run. |
+| `full`   | `true` reviews the whole PR and ignores the last reviewed head. A head that is already reviewed is always reviewed in full. |
+
+It returns the review session ID. For a dry run it also returns the report path.
+The one-review-per-PR rule holds: if a review already runs for the PR, the tool
+refuses. A manual start ignores the failure limit for a head.
+
 ### Agents
 
 | Agent               | Role                                                                    |

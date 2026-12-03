@@ -169,7 +169,7 @@ async function harness(options: Options = {}) {
 			const event = {
 				sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build",
 				system: [] as { type: "text"; text: string }[],
-				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_review_plan: {}, shepherd_review_finish: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {}, shepherd_work_plan: {}, shepherd_work_status: {}, shepherd_work_stop: {}, shepherd_tell_assistant: {} },
+				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_request_start: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_review_plan: {}, shepherd_review_finish: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {}, shepherd_work_plan: {}, shepherd_work_status: {}, shepherd_work_stop: {}, shepherd_tell_assistant: {} },
 			};
 			await sessionHooks.get(kind)!(event as unknown as Parameters<SessionHook>[0]);
 			return event;
@@ -1558,6 +1558,18 @@ test("tell_assistant queues an understanding change for the assistant with the P
 		expect(event).toMatchObject({ source: "pr-lead", kind: "understanding_change", urgency: "urgent", repo: "acme/docs", pr: "https://github.com/acme/docs/pull/1", paths: ["src/queue.ts"] });
 		await expect(app.call("tell_assistant", { title: "Status", body: "Still going", urgency: "digest" }, "socket")).rejects.toThrow("Only PR leads");
 		await expect(app.call("tell_assistant", { title: "x", body: "y", urgency: "now" }, "doc")).rejects.toThrow("urgency");
+	} finally { await app.cleanup?.(); }
+});
+
+test("the start tool is hidden from shepherd agents and rejected by the tool hook", async () => {
+	const app = await harness({ reviews: true });
+	try {
+		expect(app.toolDescription("review_request_start")).toContain("Start a PR review now");
+		for (const agent of ["pr-lead", "pr-planner", "pr-advisor", "assistant", "pr-reviewer"]) {
+			expect(Object.keys((await app.modelContext("socket", agent)).tools)).not.toContain("shepherd_review_request_start");
+			await expect(app.before("shepherd_review_request_start", {}, "socket", agent)).rejects.toThrow();
+		}
+		await app.before("shepherd_review_request_start", {}, "socket", "build");
 	} finally { await app.cleanup?.(); }
 });
 
