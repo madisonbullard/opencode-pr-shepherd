@@ -26,7 +26,7 @@ cd ~/src/opencode-pr-shepherd && bun install
 ln -s ~/src/opencode-pr-shepherd/agents/pr-lead.md ~/.config/opencode/agents/pr-lead.md
 ln -s ~/src/opencode-pr-shepherd/agents/pr-planner.md ~/.config/opencode/agents/pr-planner.md
 ln -s ~/src/opencode-pr-shepherd/agents/pr-advisor.md ~/.config/opencode/agents/pr-advisor.md
-for name in pr-reviewer pr-review-finder pr-review-skeptic pr-review-writer; do
+for name in pr-reviewer pr-review-finder pr-review-skeptic pr-review-writer assistant; do
 	ln -s ~/src/opencode-pr-shepherd/agents/$name.md ~/.config/opencode/agents/$name.md
 done
 ```
@@ -613,6 +613,61 @@ in that folder and sets `experimental.location_idle_timeout` to `false` so the
 poller stays loaded. It records each pulse; another loaded folder wakes it if
 that record is older than three minutes. One folder tries at a time. Each GitHub
 query has a time limit. The plugin does not rename PR sessions.
+
+## Assistant
+
+One long-running session, titled "Assistant", tells you about changes that matter
+to your work. It is on by default. It sends no status, no "nothing changed"
+notes, and no phone alerts.
+
+- **Session.** The plugin creates it once, with the `assistant` agent, in your
+  home folder. The ID is stored at `assistant/session`. If you delete the session,
+  the plugin makes a new one. If you archive it, the plugin restores it. You can
+  ask it questions there. It uses read-only tools.
+- **Your work.** The poller reads your recent sessions with the local
+  `opencode api` command (read-only GET calls). It uses root sessions from the
+  last `workWindowDays` days and skips the assistant, PR leads, planners,
+  advisors and reviewers. For each session it keeps the folder, the Git repo
+  (from `origin`), and the files the session changed (from the changed-file list
+  on each assistant message). The compact result is stored at `assistant/work-model`.
+  The model is rebuilt when events wait and at least every five minutes. A rebuild
+  reads the changed files of at most ten sessions that changed since the last read.
+- **Events.** Features add events under `assistant/inbox/` (see
+  `src/assistant-events.ts`). PR leads, planners, advisors and reviewers can call
+  `shepherd.tell_assistant` for a major finding that changes how a system works.
+  Finished reviews of other people's PRs add events too.
+- **Relevance.** An event matters when its repo is in your work model and one of
+  its paths is a file you changed or sits in the same folder. An event without
+  paths matches on the repo alone. An `understanding_change` always matters.
+  Other events are removed without a message. If the work model is not available
+  yet, nothing is removed.
+- **Delivery.** The coordinator poller (the folder that polls GitHub; it runs
+  even when no PR is tracked) sends urgent events at once, in one batch per pulse.
+  Digest events wait. Once a day, at the first pulse after `digestHour` local
+  time, it sends the held events in one batch. It sends nothing when none are
+  held. The day is saved in `assistant/state`, so a restart does not repeat a
+  digest. An event leaves the inbox only after the session accepts the message.
+  Each batch has a stable ID, so a retry does not add a second message.
+
+Settings, with their defaults:
+
+```jsonc
+{
+	"plugins": [
+		{
+			"package": "/absolute/path/to/opencode-pr-shepherd",
+			"options": {
+				"features": { "assistant": true },
+				"assistant": { "digestHour": 9, "workWindowDays": 14 }
+			}
+		}
+	]
+}
+```
+
+Set `features.assistant` to `false` to turn the feature off. Then the plugin
+reads no sessions, registers no `shepherd.tell_assistant` tool, and sends no
+messages. `digestHour` is 0 to 23. `workWindowDays` is 1 to 90.
 
 ## Checks
 

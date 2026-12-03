@@ -44,6 +44,10 @@ import { serial } from "./lock";
 import { baseline, decodeCursor, digest, mergeCommand, mergeProblems, prTarget, readyCommand, reviewerCommand, step, type Cursor } from "./pulse";
 import { agentMessage, directSessionWrite, inboxCommand, INBOX_BLOCKED, routing } from "./routing";
 import { reviews } from "./reviews";
+import { ASSISTANT } from "./assistant";
+import { emitAssistantEvent } from "./assistant-events";
+import { parseTell, tellSource, TELL_ASSISTANT_DESCRIPTION, TELL_ASSISTANT_INPUT } from "./assistant-tool";
+import { wireAssistant } from "./assistant-wire";
 import { planning, planningRevision } from "./planning";
 import { reviewRequests } from "./review-flow";
 import { settings } from "./settings";
@@ -112,8 +116,8 @@ export default Plugin.define({
 		// The `owner` option names the person the agents work for. Without it, prompts say "the user".
 		const owner = typeof ctx.options.owner === "string" && ctx.options.owner.trim() ? ctx.options.owner.trim() : undefined;
 		const user = owner ?? "the user";
-		const cfg = settings(ctx.options);
-		const leads = cfg.features.prLeads;
+		const config = settings(ctx.options);
+		const leads = config.features.prLeads;
 		const users = owner ? `${owner}'s` : "the user's";
 		const outcomeCoalesceMs =
 			typeof ctx.options.outcomeCoalesceMs === "number" && Number.isFinite(ctx.options.outcomeCoalesceMs) && ctx.options.outcomeCoalesceMs >= 0
@@ -408,10 +412,13 @@ export default Plugin.define({
 			return lead.id;
 		}
 
-		const review = cfg.features.reviewRequests ? reviewRequests(ctx, cfg.reviewRequests, {
+		const review = config.features.reviewRequests ? reviewRequests(ctx, config.reviewRequests, {
 			home: HOME, run, report, root, gone: (sessionID) => gone(sessionID), signal: controller.signal,
 			busy: (sessionID) => { activity = undefined; return treeBusy(sessionID); },
 		}) : undefined;
+
+
+		const assistantFeed = config.features.assistant ? wireAssistant(ctx, { user, settings: config.assistant, home: HOME, run, report, signal: controller.signal }) : undefined;
 
 		await ctx.tool.transform((all) => {
 			all.namespace({
@@ -643,6 +650,19 @@ export default Plugin.define({
 						metadata: { source: "pr-shepherd-next-steps", senderSessionID: sender.id, senderMessageID: context.messageID, authority: "agent" },
 					});
 					return { content: `Reminder queued for ${label(entry.pr)}. This is not a reply: the lead stays quiet if nothing changed. Check parent messages before you claim a follow-up.` };
+				},
+			});
+			if (assistantFeed) all.add({
+				name: "tell_assistant",
+				description: TELL_ASSISTANT_DESCRIPTION,
+				input: TELL_ASSISTANT_INPUT,
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					const tell = parseTell(input);
+					const source = tellSource(context.agent);
+					const entry = await ownedFor(context.sessionID).catch(() => undefined);
+					await emitAssistantEvent(ctx.storage, { ...tell, id: randomUUID(), source, kind: "understanding_change", ...(entry ? { repo: tell.repo ?? `${entry.pr.owner}/${entry.pr.repo}`, pr: tell.pr ?? entry.pr.url } : {}) });
+					return { content: "Queued for the assistant. It decides what to tell the owner." };
 				},
 			});
 			editor.add({
@@ -958,6 +978,12 @@ export default Plugin.define({
 		// the lead's own children get one line.
 		async function channelContext(event: SessionContext) {
 			delete event.tools[INBOX_TOOL];
+			if (![LEAD, PLANNER, ADVISOR, "pr-reviewer"].includes(event.agent)) delete event.tools.shepherd_tell_assistant;
+			if (assistantFeed && event.agent === ASSISTANT) {
+				for (const name of Object.keys(event.tools)) if (name.startsWith("shepherd_")) delete event.tools[name];
+				if (owner) event.system.push({ type: "text", text: `The user is ${owner}.` });
+				return;
+			}
 			if (await review?.context(event)) return;
 			if (owner && [LEAD, ADVISOR, PLANNER].includes(event.agent)) event.system.push({ type: "text", text: `The user is ${owner}.` });
 			if (event.agent === ADVISOR) {
@@ -1264,6 +1290,7 @@ export default Plugin.define({
 				live.push(entry);
 			}
 			await serial("pr-shepherd:observations", () => poll(live));
+			await assistantFeed?.pulse().catch((error) => report("assistant pulse failed", error));
 			await ctx.storage.set("last-poll", Date.now());
 		}
 
@@ -1273,7 +1300,7 @@ export default Plugin.define({
 			running = true;
 			try {
 				if (coordinator) await coordinate();
-				else if (review || (await watching()).length > 0) await ensurePoller(controller.signal);
+				else if (review || assistantFeed || (await watching()).length > 0) await ensurePoller(controller.signal);
 			} catch (error) {
 				if (!controller.signal.aborted) report(coordinator ? "pulse failed" : "could not wake the poller", error);
 			} finally {
@@ -1296,7 +1323,7 @@ export default Plugin.define({
 		}
 
 		const timer = setInterval(() => void tick(), POLL_MS);
-		const reviewTimer = review && coordinator ? setInterval(() => void reviewTick(), cfg.reviewRequests.pollMs) : undefined;
+		const reviewTimer = review && coordinator ? setInterval(() => void reviewTick(), config.reviewRequests.pollMs) : undefined;
 		void tick();
 		void reviewTick();
 		return async () => {

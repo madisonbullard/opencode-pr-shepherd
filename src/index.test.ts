@@ -9,6 +9,7 @@ import { parse } from "./github";
 import { baseline } from "./pulse";
 import { planInput, reportInput, conclusionInput, completeRound, round, revision } from "./review.fixture";
 import { parseConclusion } from "./review";
+import { emitAssistantEvent } from "./assistant-events";
 
 const state = mkdtempSync(join(tmpdir(), "shepherd-routing-test-"));
 const previousState = process.env.XDG_STATE_HOME;
@@ -52,8 +53,12 @@ type Options = {
 	childPageSize?: number;
 	owner?: string;
 	outcomeCoalesceMs?: number;
-	// Review requests are off unless a test needs them: they would search GitHub with the real gh.
-	settings?: object;
+	// The assistant reads real sessions through the CLI, so tests turn it on only when they need it.
+	assistant?: boolean;
+	// Review requests search GitHub with the real gh, so tests turn them on only when they need them.
+	reviews?: boolean;
+	// Other plugin options, such as features.prLeads.
+	settings?: { features?: object };
 };
 
 async function harness(options: Options = {}) {
@@ -127,8 +132,8 @@ async function harness(options: Options = {}) {
 			},
 		},
 		options: {
-			features: { reviewRequests: false },
 			...options.settings,
+			features: { assistant: options.assistant ?? false, reviewRequests: options.reviews ?? false, ...options.settings?.features },
 			...(options.owner === undefined ? {} : { owner: options.owner }),
 			...(options.outcomeCoalesceMs === undefined ? {} : { outcomeCoalesceMs: options.outcomeCoalesceMs }),
 		},
@@ -164,7 +169,7 @@ async function harness(options: Options = {}) {
 			const event = {
 				sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build",
 				system: [] as { type: "text"; text: string }[],
-				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_review_plan: {}, shepherd_review_finish: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {}, shepherd_work_plan: {}, shepherd_work_status: {}, shepherd_work_stop: {} },
+				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_review_plan: {}, shepherd_review_finish: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {}, shepherd_work_plan: {}, shepherd_work_status: {}, shepherd_work_stop: {}, shepherd_tell_assistant: {} },
 			};
 			await sessionHooks.get(kind)!(event as unknown as Parameters<SessionHook>[0]);
 			return event;
@@ -1472,7 +1477,7 @@ function searchTools() {
 
 test("the poller searches for review requests even when no PR is tracked", async () => {
 	const tools = searchTools();
-	const app = await harness({ directory: HOME, settings: { features: { reviewRequests: true } } });
+	const app = await harness({ directory: HOME, reviews: true });
 	try {
 		expect(await until(() => tools.gh().includes("user-review-requested:@me"))).toBe(true);
 		expect(app.created).toEqual([]);
@@ -1483,7 +1488,7 @@ test("the poller searches for review requests even when no PR is tracked", async
 test("a folder that is not the poller wakes it for review requests when no PR is tracked", async () => {
 	const tools = searchTools();
 	const stored = new Map<string, unknown>([["pulse", Date.now() - 10 * 60_000]]);
-	const app = await harness({ stored, settings: { features: { reviewRequests: true } } });
+	const app = await harness({ stored, reviews: true });
 	try {
 		expect(await until(() => tools.calls().length > 0)).toBe(true);
 		expect(tools.calls()).toEqual([wakeCall]);
@@ -1519,7 +1524,7 @@ test("turning off PR leads removes tracking, takeover, origin rules, and lead po
 });
 
 test("review agents get no PR lead origin rules, and a reviewer cannot ask or push", async () => {
-	const app = await harness({ settings: { features: { reviewRequests: true } } });
+	const app = await harness({ reviews: true });
 	try {
 		const reviewer = await app.modelContext("socket", "pr-reviewer");
 		expect(reviewer.system).toEqual([]);
@@ -1543,4 +1548,66 @@ test("review agents get no PR lead origin rules, and a reviewer cannot ask or pu
 		for (const hook of app.hooks) await hook(other);
 		expect(other.effect).toBe("allow");
 	} finally { await app.cleanup?.(); }
+});
+
+test("tell_assistant queues an understanding change for the assistant with the PR it knows", async () => {
+	const app = await harness({ assistant: true });
+	try {
+		await app.call("tell_assistant", { title: "Retries moved", body: "Jobs now retry in the queue.", urgency: "urgent", paths: ["src/queue.ts"] }, "doc");
+		const [event] = [...app.stored].filter(([key]) => key.startsWith("assistant/inbox/")).map(([, value]) => value);
+		expect(event).toMatchObject({ source: "pr-lead", kind: "understanding_change", urgency: "urgent", repo: "acme/docs", pr: "https://github.com/acme/docs/pull/1", paths: ["src/queue.ts"] });
+		await expect(app.call("tell_assistant", { title: "Status", body: "Still going", urgency: "digest" }, "socket")).rejects.toThrow("Only PR leads");
+		await expect(app.call("tell_assistant", { title: "x", body: "y", urgency: "now" }, "doc")).rejects.toThrow("urgency");
+	} finally { await app.cleanup?.(); }
+});
+
+test("with the assistant off, tell_assistant is not registered", async () => {
+	const app = await harness();
+	try {
+		expect(app.toolDescription("tell_assistant")).toBeUndefined();
+	} finally { await app.cleanup?.(); }
+});
+
+test("only PR agents see tell_assistant, and the assistant gets no shepherd tools or PR rules", async () => {
+	const app = await harness({ assistant: true, owner: "Ada" });
+	try {
+		expect(app.toolDescription("tell_assistant")!.length).toBeLessThan(200);
+		expect(Object.keys((await app.modelContext("socket", "build")).tools)).not.toContain("shepherd_tell_assistant");
+		expect(Object.keys((await app.modelContext("doc", "pr-lead")).tools)).toContain("shepherd_tell_assistant");
+		const assistant = await app.modelContext("socket", "assistant");
+		expect(Object.keys(assistant.tools).filter((name) => name.startsWith("shepherd_"))).toEqual([]);
+		expect(assistant.system.map((part) => part.text).join("\n")).toBe("The user is Ada.");
+	} finally { await app.cleanup?.(); }
+});
+
+test("the poller tells the assistant session about an urgent event even when no PR is tracked", async () => {
+	const tools = commands();
+	const stored = new Map<string, unknown>();
+	await emitAssistantEvent(stored as unknown as Parameters<typeof emitAssistantEvent>[0], { id: "e1", source: "pr-lead", kind: "understanding_change", urgency: "urgent", title: "Retries moved", body: "Jobs retry in the queue.", repo: "acme/docs" });
+	const app = await harness({ directory: HOME, assistant: true, stored, entries: [] });
+	try {
+		expect(await until(() => app.sent.length === 1)).toBe(true);
+		expect(app.created).toMatchObject([{ agent: "assistant" }]);
+		expect(app.sent[0]).toMatchObject({ sessionID: app.created[0].id, type: "synthetic" });
+		expect(app.sent[0].text).toContain("Retries moved");
+		expect(stored.get("assistant/session")).toBe(app.created[0].id);
+		expect([...stored.keys()].filter((key) => key.startsWith("assistant/inbox/"))).toEqual([]);
+		expect(stored.has("assistant/work-model")).toBe(true);
+		expect(tools.calls().some((call) => call.startsWith("api get /api/session?"))).toBe(true);
+	} finally {
+		await app.cleanup?.();
+		tools.restore();
+	}
+});
+
+test("with the assistant on, another folder loads a stopped poller even when no PR is tracked", async () => {
+	const tools = commands();
+	const app = await harness({ assistant: true, entries: [], stored: new Map([["pulse", Date.now() - 10 * 60_000]]) });
+	try {
+		expect(await until(() => tools.calls().length > 0)).toBe(true);
+		expect(tools.calls()).toEqual([wakeCall]);
+	} finally {
+		await app.cleanup?.();
+		tools.restore();
+	}
 });

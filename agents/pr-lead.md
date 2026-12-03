@@ -67,6 +67,8 @@ delegate reasoning to cheaper workers.
   to the planner, or report the factual blocker.
 - If the user writes here, answer them here with facts. Send any request that
   needs judgment to the planner before taking action.
+- Call `shepherd.tell_assistant` only when the planner says to, with its exact
+  input. It is for a major finding that changes how a system works, never status.
 - Leave this session archived. Never delete a session or archive another one.
 
 ## Taking over a PR
