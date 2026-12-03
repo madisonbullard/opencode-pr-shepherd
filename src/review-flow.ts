@@ -94,7 +94,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 
 	// A plugin-owned bare clone holds the objects. Each review gets a detached worktree at the PR head.
 	// An existing local clone of the user is never reused, so no review can touch their files.
-	const prepare = (run: Run) => serial("pr-shepherd:review-git", async () => {
+	const prepare = (run: Run, existingTree?: string) => serial("pr-shepherd:review-git", async () => {
 		const clone = clonePath(home, run);
 		const tree = worktreePath(home, run);
 		if (!existsSync(clone)) {
@@ -104,6 +104,10 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		await git(clone, ["fetch", "--quiet", "origin", `+refs/pull/${run.number}/head:refs/shepherd/pull/${run.number}`]);
 		await git(clone, ["cat-file", "-e", `${run.head}^{commit}`]).catch(() => { throw new Error(`The PR head moved after the search: ${run.head} is not in the fetched branch. The next pulse tries again.`); });
 		await git(clone, ["fetch", "--quiet", "origin", run.base]).catch(() => {});
+		if (existingTree) {
+			await git(existingTree, ["checkout", "--detach", run.head]);
+			return existingTree;
+		}
 		rmSync(tree, { recursive: true, force: true });
 		await git(clone, ["worktree", "prune"]);
 		await git(clone, ["worktree", "add", "--detach", tree, run.head]);
@@ -263,12 +267,28 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 	async function post(run: Run, review: Review, abort: AbortSignal, sessionID: string) {
 		const key = prKey(run);
 		return serial(`pr-shepherd:review-post:${key}`, async () => {
-			if ((await load(run))?.reviewed === run.head) return { content: `The review of ${run.head.slice(0, 7)} is already recorded. Stop.` };
+			const state = await load(run);
+			if (state?.reviewed === run.head) return { content: `The review of ${run.head.slice(0, 7)} is already recorded. Stop.` };
+			if (state?.running?.session !== sessionID || state.running.run.head !== run.head || state.running.run.base !== run.base) throw new Error("The review round is no longer current.");
+			abort.throwIfAborted();
 			// A dry run writes only a local report, so it may review a merged or closed PR at its final head.
 			if (!run.dryRun) {
-				const view: { state?: unknown; headRefOid?: unknown } = JSON.parse(await gh(["pr", "view", run.url, "--json", "state,headRefOid"]));
+				const view: { state?: unknown; headRefOid?: unknown; baseRefOid?: unknown } = JSON.parse(await gh(["pr", "view", run.url, "--json", "state,headRefOid,baseRefOid"]));
 				if (view.state !== "OPEN") throw new Error(`${label(run)} is no longer open. Nothing was posted.`);
-				if (view.headRefOid !== run.head) throw new Error(`${label(run)} has a new head (${String(view.headRefOid).slice(0, 7)}). You reviewed ${run.head.slice(0, 7)}. Nothing was posted; the next pulse reviews the new head.`);
+				if (view.headRefOid !== run.head || view.baseRefOid !== run.base) {
+					if (typeof view.headRefOid !== "string" || typeof view.baseRefOid !== "string") throw new Error("GitHub did not return the current review revision.");
+					const running = state.running;
+					const next: Run = { ...run, head: view.headRefOid, base: view.baseRefOid, last: undefined };
+					const changed = await files(next);
+					await prepare(next, running.worktree);
+					const incremental = next.base === run.base && await git(running.worktree, ["merge-base", "--is-ancestor", run.head, next.head]).then(() => true, () => false);
+					await ctx.storage.set(`${SESSION}${sessionID}`, { run: next, rules: loadRules(cfg.policyDir, next.repo, changed.map((file) => file.filename)) });
+					await update(run, (current) => current && { ...current, running: { ...running, run: next, at: Date.now() } });
+					const guidance = incremental
+						? `Review the delta from ${run.head} to ${next.head} first. If broad, review the full PR. Otherwise, carry forward unaffected evidence and recheck any earlier finding or coverage affected by the delta. Score and decide on the whole PR.`
+						: "The base changed or the previous head is no longer an ancestor. Review the full PR again.";
+					return { content: `Nothing posted. Continue in this session with a fresh review round before calling the post tool again.\n\n${reviewTask(next, cfg.policyDir)}\n\n${guidance}` };
+				}
 			}
 			abort.throwIfAborted();
 			const changed = await files(run);
@@ -322,10 +342,12 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 
 	const tool: Tool = {
 		name: "review_request_post",
-		description: "pr-reviewer only: submit the final structured review. The tool computes the verdict, checks that the PR is open and the head is unchanged, then posts one review (or writes a local report in dry-run mode).",
+		description: "pr-reviewer only: submit the final structured review for the given head and base. If the PR changed, continue reviewing the new revision in this session before submitting again.",
 		input: {
 			type: "object",
 			properties: {
+				head: { type: "string", description: "Full SHA of the head reviewed" },
+				base: { type: "string", description: "Full SHA of the base reviewed" },
 				findings: {
 					type: "array", maxItems: 20, description: "Kept findings only. Empty means no comments.",
 					items: {
@@ -348,13 +370,15 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 					required: ["completeness", "correctness", "robustness", "simplicity"], additionalProperties: false,
 				},
 			},
-			required: ["findings", "summary", "scores"], additionalProperties: false,
+			required: ["head", "base", "findings", "summary", "scores"], additionalProperties: false,
 		},
 		options: { namespace: "shepherd", codemode: false },
 		async execute(input, context) {
 			const session = await ctx.session.get({ sessionID: context.sessionID });
 			const record = session.agent === REVIEWER && !session.parentID ? decodeRecord(await ctx.storage.get(`${SESSION}${session.id}`)) : undefined;
 			if (!record) throw new Error("Only a pr-reviewer session that the shepherd started for a PR can post a review.");
+			const revision: { head?: unknown; base?: unknown } = typeof input === "object" && input !== null ? input : {};
+			if (revision.head !== record.run.head || revision.base !== record.run.base) throw new Error("Submit only findings for the current review round's head and base.");
 			return post(record.run, parseReview(input), context.signal, session.id);
 		},
 	};

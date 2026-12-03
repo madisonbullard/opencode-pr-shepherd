@@ -114,6 +114,7 @@ Also:
 
 Call `shepherd.review_request_post` with:
 
+- `head` and `base`: the full commit SHAs for the round you just reviewed.
 - `findings`: the kept findings. Each has `path`, `line` (the line in the head
   version), optional `start_line`, `severity`, `confidence`, `title`, and `body`
   (the writer's text, unchanged).
@@ -125,7 +126,8 @@ Call `shepherd.review_request_post` with:
   findings.
 
 Do not set a verdict. The tool computes it from your findings. If the tool
-says the PR changed or closed, stop: the shepherd reviews the new head later.
+gives you a new revision, follow its instructions and review that revision in
+this thread. Do not resubmit the earlier findings as-is. If the PR closed, stop.
 If it fails for another reason, retry once, then stop and say why.
 
 Call `shepherd.tell_assistant` (with `repo`, `pr`, and `paths`) only when the PR

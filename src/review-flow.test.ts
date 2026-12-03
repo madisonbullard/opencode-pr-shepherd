@@ -16,7 +16,7 @@ const search = (nodes: object[]) => JSON.stringify({ data: { viewer: { login: "a
 const key = (number: number) => `review-request/acme/core/${number}`;
 const candidate = (number: number): Candidate => ({ owner: "acme", repo: "core", number, url: `https://github.com/acme/core/pull/${number}`, title: `PR ${number}`, head: sha("a"), base: sha("b") });
 const score = { score: 7, reason: "Fine." };
-const review = (findings: object[] = []) => ({ findings, summary: "Done.", scores: { completeness: score, correctness: score, robustness: score, simplicity: score } });
+const review = (findings: object[] = []) => ({ head: sha("a"), base: sha("b"), findings, summary: "Done.", scores: { completeness: score, correctness: score, robustness: score, simplicity: score } });
 const finding = (extra: object = {}) => ({ path: "src/a.ts", line: 2, severity: "major", confidence: "sure", title: "Bad", body: "This breaks it.", ...extra });
 
 type Handler = (command: string, args: readonly string[]) => string | undefined;
@@ -317,7 +317,7 @@ test("a dry run can review a merged or closed PR at its final head; the post too
 		app.calls.length = 0;
 		// The head moved on GitHub after the review began; a dry run still writes its report.
 		app.state.head = sha("e");
-		const posted = await app.execute(review([finding()]), "ses_1");
+		const posted = await app.execute({ ...review([finding()]), head: sha("f") }, "ses_1");
 		expect(posted.content).toContain("Dry run");
 		expect(app.calls.some((call) => call.startsWith("gh pr view"))).toBe(false);
 		expect(readFileSync(join(app.home, "review-requests", `acme-core-9-${sha("f")}.md`), "utf8")).toContain("Verdict: REQUEST_CHANGES");
@@ -461,16 +461,20 @@ test("a clean review approves; unsure or small findings only comment", async () 
 	expect(soft.payloads[0].event).toBe("COMMENT");
 });
 
-test("the tool refuses when the PR closed or the head moved, and posts nothing", async () => {
+test("a moved head refreshes the round in place and rejects the old submission", async () => {
 	const moved = await started();
 	moved.state.head = sha("c");
-	await expect(moved.execute(review(), "ses_1")).rejects.toThrow("new head");
+	expect((await moved.execute(review(), "ses_1")).content).toContain("Continue in this session");
+	expect(decodeState(moved.stored.get(key(1)))?.running).toMatchObject({ session: "ses_1", run: { head: sha("c") } });
+	await expect(moved.execute(review(), "ses_1")).rejects.toThrow("current review round");
 	const closed = await started();
 	closed.state.prState = "MERGED";
 	await expect(closed.execute(review(), "ses_1")).rejects.toThrow("no longer open");
 	expect(moved.payloads.length + closed.payloads.length).toBe(0);
 	expect(decodeState(moved.stored.get(key(1)))?.reviewed).toBeUndefined();
-	await expect(moved.execute({ ...review(), scores: {} }, "ses_1")).rejects.toThrow("score");
+	await expect(moved.execute({ ...review(), head: sha("c"), scores: {} }, "ses_1")).rejects.toThrow("score");
+	await moved.execute({ ...review(), head: sha("c") }, "ses_1");
+	expect(moved.payloads).toHaveLength(1);
 });
 
 test("a retry after a lost reply does not post twice: the head marker is found on GitHub", async () => {
