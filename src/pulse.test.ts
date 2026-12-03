@@ -368,7 +368,7 @@ group("github", () => {
 			reviewDecision: "APPROVED",
 			headRefOid: "abc",
 			commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
-			latestReviews: {
+			latestOpinionatedReviews: {
 				nodes: [
 					{ state: "APPROVED", author: { __typename: "User", login: "sam" } },
 					{ state: "APPROVED", author: { __typename: "Bot", login: "coderabbitai" } },

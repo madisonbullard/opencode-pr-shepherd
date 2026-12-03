@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
 import type { exec } from "./command";
-import { parse, snapshots } from "./github";
+import { parse, query, snapshots } from "./github";
 
 const prs = [{ owner: "acme", repo: "core", number: 2 }];
 const response = JSON.stringify({
 	data: {
 		viewer: { login: "ada" },
-		p0: { pullRequest: { state: "OPEN", isDraft: false, reviewDecision: "REVIEW_REQUIRED", headRefOid: "abc1234", commits: { nodes: [] }, latestReviews: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [] }, reviewThreads: { totalCount: 0, nodes: [] } } },
+		p0: { pullRequest: { state: "OPEN", isDraft: false, reviewDecision: "REVIEW_REQUIRED", headRefOid: "abc1234", commits: { nodes: [] }, latestOpinionatedReviews: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [] }, reviewThreads: { totalCount: 0, nodes: [] } } },
 	},
 });
 
@@ -211,4 +211,20 @@ test("GitHub data comes back in input order across batches", async () => {
 	expect(queries).toHaveLength(2);
 	expect(results.map((snapshot) => snapshot?.headOid)).toEqual(many.map((pr) => `head${pr.number}`));
 	expect(results[0]).toMatchObject({ viewer: "ada", reviewDecision: "REVIEW_REQUIRED" });
+});
+
+test("approvers come from latestOpinionatedReviews so a follow-up comment does not hide approval", () => {
+	const gql = query(prs);
+	expect(gql).toContain("latestOpinionatedReviews(last: 50)");
+	expect(gql).not.toContain("latestReviews(last: 50)");
+	const raw = JSON.parse(response);
+	raw.data.p0.pullRequest.latestOpinionatedReviews = {
+		nodes: [
+			{ state: "APPROVED", author: { __typename: "User", login: "eric" } },
+			{ state: "CHANGES_REQUESTED", author: { __typename: "User", login: "sam" } },
+			{ state: "DISMISSED", author: { __typename: "User", login: "pat" } },
+			{ state: "APPROVED", author: { __typename: "Bot", login: "coderabbitai" } },
+		],
+	};
+	expect(parse(JSON.stringify(raw), 1)[0]?.approvers).toEqual(["eric"]);
 });

@@ -86,7 +86,7 @@ const pullRequest = (number: number, after?: string, threadsAfter?: string) => `
 			... on StatusContext { id context state targetUrl isRequired(pullRequestNumber: ${number}) }
 		}
 	} } } } }
-	latestReviews(last: 50) { nodes { state ${AUTHOR} } }
+	latestOpinionatedReviews(last: 50) { nodes { state ${AUTHOR} } }
 	reviews(last: 50) { nodes { ${POST} state submittedAt } }
 	comments(last: 50) { nodes { ${POST} } }
 	reviewThreads(first: 100${threadsAfter ? `, after: ${JSON.stringify(threadsAfter)}` : ""}) {
@@ -137,7 +137,7 @@ type RawPullRequest = {
 		state: string;
 		contexts?: { nodes: RawCheck[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
 	} | null } }[] };
-	latestReviews: { nodes: { state: string; author?: RawAuthor }[] };
+	latestOpinionatedReviews: { nodes: { state: string; author?: RawAuthor }[] };
 	reviews: { nodes: RawPost[] };
 	comments: { nodes: RawPost[] };
 	reviewThreads: {
@@ -238,7 +238,7 @@ export function parse(output: string, count: number): (Snapshot | undefined)[] {
 			mergeable: raw.mergeable,
 			autoMerge: Boolean(raw.autoMergeRequest),
 			queueState: raw.mergeQueueEntry?.state ?? null,
-			approvers: raw.latestReviews.nodes
+			approvers: raw.latestOpinionatedReviews.nodes
 				.filter((review) => review.state === "APPROVED" && review.author?.__typename !== "Bot")
 				.map((review) => review.author?.login ?? "ghost"),
 			reviews: raw.reviews.nodes.map((review) => ({ ...post(review), state: review.state ?? "" })),

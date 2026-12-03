@@ -444,7 +444,7 @@ test("the registered panel completes against a real clean Git checkout and keeps
 			return event;
 		};
 		expect((await merge()).message).toContain("no approval from another person");
-		const approved = { ...pullRequest, headRefOid: head, reviewDecision: "APPROVED", latestReviews: { nodes: [{ author: { login: "alex" }, state: "APPROVED", body: "", submittedAt: "now" }] } };
+		const approved = { ...pullRequest, headRefOid: head, reviewDecision: "APPROVED", latestOpinionatedReviews: { nodes: [{ author: { login: "alex" }, state: "APPROVED", body: "", submittedAt: "now" }] } };
 		writeFileSync(graphFile, JSON.stringify({ data: { viewer: { login: "ada" }, p0: { pullRequest: approved } } }));
 		expect((await merge()).effect).toBe("allow");
 		const unlocked: PermissionEvent = { sessionID: "doc" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [`gh pr merge ${pr.url} --squash`] };
@@ -552,7 +552,7 @@ test("track and untrack cannot take or remove another campaign's PR", async () =
 	}
 });
 
-const pullRequest = { state: "OPEN", isDraft: false, reviewDecision: "REVIEW_REQUIRED", headRefOid: "abc1234", mergedAt: null, mergeCommit: null, commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] }, latestReviews: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [] }, reviewThreads: { totalCount: 0, nodes: [] } };
+const pullRequest = { state: "OPEN", isDraft: false, reviewDecision: "REVIEW_REQUIRED", headRefOid: "abc1234", mergedAt: null, mergeCommit: null, commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] }, latestOpinionatedReviews: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [] }, reviewThreads: { totalCount: 0, nodes: [] } };
 const graphql = JSON.stringify({ data: { viewer: { login: "ada" }, p0: { pullRequest }, p1: { pullRequest } } });
 const opencodeLog = join(state, "opencode.log");
 const docCursor = "cursor/acme/docs/1";
@@ -1320,7 +1320,7 @@ test("shepherd.ready and shepherd.merge enforce the advisor panel and execute gh
 					headRefOid: revision.head,
 					baseRefOid: revision.base,
 					reviewDecision: "APPROVED",
-					latestReviews: { nodes: [{ author: { login: "alex" }, state: "APPROVED", body: "", submittedAt: "now" }] },
+					latestOpinionatedReviews: { nodes: [{ author: { login: "alex" }, state: "APPROVED", body: "", submittedAt: "now" }] },
 				},
 			},
 		},
