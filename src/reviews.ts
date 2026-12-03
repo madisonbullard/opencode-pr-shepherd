@@ -124,7 +124,7 @@ type ReviewStatus = {
 };
 type Recovery = {
 	planID: string; paused: boolean; reason: string; updatedAt: number; requestID?: string;
-	notice?: { stage: string; id: string; text: string; sent: boolean };
+	notice?: { stage: string; id: string; text: string; sent: boolean; sentAt?: number; escalated?: boolean };
 };
 const recoveryKey = (entry: Tracked) => `review-recovery/${key(entry.pr)}`;
 function parseRecovery(value: unknown): Recovery | undefined {
@@ -134,7 +134,7 @@ function parseRecovery(value: unknown): Recovery | undefined {
 	if (typeof raw.planID !== "string" || typeof raw.paused !== "boolean" || typeof raw.reason !== "string" ||
 		typeof raw.updatedAt !== "number" || !Number.isFinite(raw.updatedAt) ||
 		(raw.requestID !== undefined && typeof raw.requestID !== "string") ||
-		(raw.notice !== undefined && (typeof raw.notice !== "object" || raw.notice === null || typeof raw.notice.stage !== "string" || typeof raw.notice.id !== "string" || typeof raw.notice.text !== "string" || typeof raw.notice.sent !== "boolean"))) throw new Error("Invalid review recovery state");
+		(raw.notice !== undefined && (typeof raw.notice !== "object" || raw.notice === null || typeof raw.notice.stage !== "string" || typeof raw.notice.id !== "string" || typeof raw.notice.text !== "string" || typeof raw.notice.sent !== "boolean" || (raw.notice.sentAt !== undefined && (typeof raw.notice.sentAt !== "number" || !Number.isFinite(raw.notice.sentAt))) || (raw.notice.escalated !== undefined && typeof raw.notice.escalated !== "boolean")))) throw new Error("Invalid review recovery state");
 	return { planID: raw.planID, paused: raw.paused, reason: raw.reason, updatedAt: raw.updatedAt, ...(raw.requestID ? { requestID: raw.requestID } : {}), ...(raw.notice ? { notice: raw.notice } : {}) };
 }
 
@@ -377,7 +377,7 @@ export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string)
 				return renderReview(round, current, entry.pr);
 			});
 		},
-		async recover(entry: Tracked, revision: Revision, active: () => Promise<{ [id: string]: unknown }>, signal: AbortSignal) {
+		async recover(entry: Tracked, revision: Revision, active: () => Promise<{ [id: string]: unknown }>, signal: AbortSignal, onStall?: (entry: Tracked, message: string) => Promise<void>) {
 			await serial(lockKey(entry), async () => {
 				const state = parseRecovery(await ctx.storage.get(recoveryKey(entry)));
 				if (!state || state.paused) return; // Legacy and held rounds stay quiet.
@@ -399,8 +399,14 @@ export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string)
 				const missing = round.plan.advisors.filter((advisor) => !round.reports.some((report) => report.advisorID === advisor.id)).map((advisor) => advisor.id).sort();
 				const unreported = children.filter((child) => child.agent === "pr-advisor" && !round.reports.some((report) => report.sessionID === child.id)).map((child) => child.id).sort();
 				const stage = JSON.stringify([missing, unreported]);
-				if (state.notice?.stage === stage && state.notice.sent) return;
 				const issue = complete ? "has all reports but no final scorecard" : children.length === 0 ? "has no advisor sessions" : `has missing saved reports: ${missing.join(", ")}; unreported advisor sessions: ${unreported.join(", ") || "none"}`;
+				if (state.notice?.stage === stage && state.notice.sent) {
+					if (onStall && !state.notice.escalated && typeof state.notice.sentAt === "number" && Date.now() - Math.max(state.notice.sentAt, updated) >= 10 * 60_000) {
+						await ctx.storage.set(recoveryKey(entry), { ...state, notice: { ...state.notice, escalated: true } });
+						await onStall(entry, `PR lead is still stalled after panel recovery reminder: round ${round.id.slice(0, 8)} ${issue}.`);
+					}
+					return;
+				}
 				const notice = state.notice?.stage === stage ? state.notice : {
 					stage, sent: false,
 					id: `msg_shepherd_recovery_${createHash("sha256").update(JSON.stringify([entry.sessionID, round.id, state.requestID ?? state.updatedAt, stage])).digest("hex")}`,
@@ -412,7 +418,7 @@ export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string)
 					id: notice.id, sessionID: entry.sessionID, text: notice.text, delivery: "queue", resume: true,
 					metadata: { source: "pr-shepherd-review-recovery", authority: "observation" },
 				});
-				await ctx.storage.set(recoveryKey(entry), { ...state, notice: { ...notice, sent: true } });
+				await ctx.storage.set(recoveryKey(entry), { ...state, notice: { ...notice, sent: true, sentAt: Date.now(), escalated: false } });
 			});
 		},
 		async problems(entry: Tracked, cwd: string, signal: AbortSignal, expectedHead?: string): Promise<string[]> {
@@ -425,13 +431,26 @@ export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string)
 				} catch (error) { return [`Could not verify advisor panel: ${error instanceof Error ? error.message : String(error)}`]; }
 			});
 		},
-		async summary(entry: Tracked): Promise<string> {
+		async summary(entry: Tracked, live?: { active?: { [id: string]: unknown }; cwd?: string; signal?: AbortSignal }): Promise<string> {
 			try {
 				const round = await load(entry);
 				if (!round) return "Advisor panel: not started.";
 				const final = round.conclusion;
 				const problems = reviewProblems(round, round.revision);
-				return `Advisor panel: ${round.reports.length}/${round.plan.advisors.length} reports; ${final ? `${final.recommendation}; ${SCORE_NAMES.map((name) => `${name} ${final.scores[name].value ?? "not assessed"}${name === "shouldMerge" && final.scores[name].value !== null ? "%" : ""}`).join(", ")}; confidence ${final.confidence}` : "no final scorecard"}. Saved gate: ${problems.length ? "blocked" : "complete at reviewed revision"}. Reviewed head ${round.revision.head}, base ${round.revision.base}; freshness not checked.`;
+				let liveNote = "";
+				if (!final && live?.cwd && live.signal) {
+					const started = Date.parse(round.createdAt);
+					const advisors = await childrenOf(entry.sessionID, live.cwd, AbortSignal.any([live.signal, AbortSignal.timeout(5_000)]))
+						.then((list) => list.filter((child) => child.parentID === entry.sessionID && child.agent === "pr-advisor" && child.time.created >= started))
+						.catch(() => undefined);
+					if (advisors !== undefined) {
+						const running = advisors.filter((child) => Boolean(live.active?.[child.id])).length;
+						if (round.reports.length < round.plan.advisors.length) {
+							liveNote = advisors.length === 0 ? " (0 advisors spawned)" : running > 0 ? ` (${running} running, ${advisors.length} spawned)` : ` (${advisors.length} spawned, 0 running)`;
+						}
+					}
+				}
+				return `Advisor panel: ${round.reports.length}/${round.plan.advisors.length} reports${liveNote}; ${final ? `${final.recommendation}; ${SCORE_NAMES.map((name) => `${name} ${final.scores[name].value ?? "not assessed"}${name === "shouldMerge" && final.scores[name].value !== null ? "%" : ""}`).join(", ")}; confidence ${final.confidence}` : "no final scorecard"}. Saved gate: ${problems.length ? "blocked" : "complete at reviewed revision"}. Reviewed head ${round.revision.head}, base ${round.revision.base}; freshness not checked.`;
 			} catch { return "Advisor panel: saved review is invalid or belongs to another lead; new review required."; }
 		},
 	};

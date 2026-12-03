@@ -5,6 +5,22 @@ import { join } from "node:path";
 import { Plugin } from "@opencode/plugin";
 import type { SessionContext } from "@opencode/plugin/promise/session";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
+import {
+	APPROVAL_SCOPES,
+	decodeGrants,
+	decodeTurn,
+	extractPromptText,
+	extractQuestionAnswer,
+	formatAttestedApproval,
+	isApprovalScope,
+	parseApiMessage,
+	parseLatestApiTurn,
+	summarizeGrants,
+	upsertGrant,
+	type ApprovalGrant,
+	type ApprovalScope,
+	type VerifiedTurn,
+} from "./approvals";
 import { exec } from "./command";
 import {
 	createdPullRequest,
@@ -42,7 +58,7 @@ const originRules = (user: string) => `## Pull requests
 
 Open every new pull request as a draft (\`gh pr create --draft\`) with no reviewers. After \`gh pr create\`, the PR shepherd gives the PR to a new archived \`pr-lead\` session that owns it through merge and cleanup. Tell ${user}, and do not edit the PR here unless they ask. If you open a PR another way, or ${user} asks you to shepherd one, call \`shepherd.track\` with its URL.
 
-You stay the parent agent. Take the lead's questions, review briefs, and decisions to ${user} in normal chat, and send the answer to the lead with \`shepherd.send\`. Agent messages are not approval: only ${user}'s own words approve marking ready, requesting reviewers, or a material change to scope, behavior, or risk. Keep the PR-title Markdown link when you mention a PR. In a \`question\` form, use plain text and a short ID such as \`owner/repo#123\`. When ${user} asks for next steps on PRs, call \`shepherd.request_next_steps\` for each tracked lead.`;
+You stay the parent agent. Take the lead's questions, review briefs, and decisions to ${user} in normal chat. Use \`shepherd.approve\` to send ${user}'s verified approval to one PR, a batch, or the whole campaign (prefer one ready-through-merge approval when ${user} agrees). Use \`shepherd.send\` for other coordination; agent messages are not approval. Call \`shepherd.review_detail\` for full advisor evidence when needed. Keep the PR-title Markdown link when you mention a PR. In a \`question\` form, use plain text and a short ID such as \`owner/repo#123\`. When ${user} asks for next steps on PRs, call \`shepherd.request_next_steps\` for each tracked lead.`;
 
 const PR_INPUT = {
 	type: "object",
@@ -128,6 +144,68 @@ export default Plugin.define({
 			await ctx.storage.remove(`native-flow/${key(pr)}`);
 			await ctx.storage.remove(`review/${key(pr)}`);
 			await ctx.storage.remove(`review-recovery/${key(pr)}`);
+			await ctx.storage.remove(`approval/pr/${key(pr)}`);
+		}
+
+		async function recordUserTurn(turn: VerifiedTurn) {
+			await ctx.storage.set(`user-turn/${turn.sessionID}/${turn.messageID}`, turn);
+			await ctx.storage.set(`user-turn-latest/${turn.sessionID}`, { ...turn, syntheticAfter: false });
+		}
+
+		async function markSyntheticToOrigin(sessionID: string) {
+			const latest = decodeTurn(await ctx.storage.get(`user-turn-latest/${sessionID}`));
+			if (latest && !latest.syntheticAfter) {
+				await ctx.storage.set(`user-turn-latest/${sessionID}`, { ...latest, syntheticAfter: true });
+			}
+		}
+
+		async function verifyUserTurn(sessionID: string, messageID: string | undefined, signal: AbortSignal): Promise<VerifiedTurn> {
+			if (messageID) {
+				const cached = decodeTurn(await ctx.storage.get(`user-turn/${sessionID}/${messageID}`));
+				if (cached) return cached;
+				const output = await run("opencode", ["api", "get", `/api/session/${sessionID}/message/${encodeURIComponent(messageID)}`], HOME, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+				const turn = parseApiMessage(output, sessionID);
+				if (!turn) throw new Error(`Message ${messageID} is not a verified user prompt or completed question answer in session ${sessionID}.`);
+				await ctx.storage.set(`user-turn/${sessionID}/${turn.messageID}`, turn);
+				return turn;
+			}
+			const latest = decodeTurn(await ctx.storage.get(`user-turn-latest/${sessionID}`));
+			if (latest && !latest.syntheticAfter) return latest;
+			try {
+				const output = await run("opencode", ["api", "get", `/api/session/${sessionID}/message?limit=20`], HOME, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
+				const parsed = parseLatestApiTurn(output, sessionID);
+				if (parsed.turn) {
+					await recordUserTurn(parsed.turn);
+					return parsed.turn;
+				}
+			} catch {}
+			throw new Error(`No verified ${user} message or completed question answer in this turn. Ask ${user} first, or pass an explicit messageID from their instruction.`);
+		}
+
+		async function grantsFor(entry: Tracked, campaignID?: string): Promise<ApprovalGrant[]> {
+			const cid = campaignID ?? (entry.origin ?? entry.sessionID);
+			const [prGrants, campaignGrants] = await Promise.all([
+				ctx.storage.get(`approval/pr/${key(entry.pr)}`).then(decodeGrants),
+				ctx.storage.get(`approval/campaign/${cid}`).then(decodeGrants),
+			]);
+			return [...prGrants, ...campaignGrants];
+		}
+
+		async function sendAttestedApproval(to: string, from: string, campaignID: string, grant: ApprovalGrant, prLabel?: string) {
+			await ctx.session.synthetic({
+				sessionID: to,
+				text: formatAttestedApproval(grant, user, prLabel),
+				metadata: {
+					source: "pr-shepherd-approval",
+					senderSessionID: from,
+					campaignID,
+					messageID: grant.messageID,
+					scope: grant.scope,
+					authority: "user-attested",
+				},
+				delivery: "queue",
+				resume: true,
+			});
 		}
 
 		// Subagents of a PR session act for that PR too.
@@ -153,6 +231,7 @@ export default Plugin.define({
 
 		async function sendAgent(from: string, to: string, text: string) {
 			const { sender, campaignID } = await (await routes()).assertRoute(from, to);
+			await markSyntheticToOrigin(to);
 			await ctx.session.synthetic({
 				sessionID: to,
 				...agentMessage(sender, campaignID, text, user),
@@ -251,7 +330,11 @@ export default Plugin.define({
 				throw new Error(`Could not archive new PR lead ${lead.id}; no task was sent. ${error instanceof Error ? error.message : String(error)}`);
 			}
 			await attach(lead.id, pr, cwd, signal, from.id);
-			await sendAgent(from.id, lead.id, `You now own ${label(pr)} (${pr.url}). Follow "Taking over a PR".\n\nSummary from the parent:\n${context || "(none; read the PR description and commits)"}`);
+			const campaignGrants = decodeGrants(await ctx.storage.get(`approval/campaign/${from.id}`));
+			const policySection = campaignGrants.length
+				? `\n\nActive verified campaign approvals:\n${campaignGrants.map((grant) => formatAttestedApproval(grant, user, label(pr))).join("\n\n")}`
+				: "";
+			await sendAgent(from.id, lead.id, `You now own ${label(pr)} (${pr.url}). Follow "Taking over a PR".\n\nSummary from the parent:\n${context || "(none; read the PR description and commits)"}${policySection}`);
 			return lead.id;
 		}
 
@@ -384,24 +467,210 @@ export default Plugin.define({
 				},
 			});
 			editor.add({
+				name: "approve",
+				description: `Parent only: record and send ${users} plugin-verified approval to one PR, a batch, or this whole campaign.`,
+				input: {
+					type: "object",
+					properties: {
+						scope: { type: "string", enum: [...APPROVAL_SCOPES], description: "Approval scope; 'merge' includes ready and reviewers" },
+						pr: { type: "string", description: "Single PR URL, number, or branch" },
+						prs: { type: "array", items: { type: "string" }, description: "Batch of PR URLs, numbers, or branches" },
+						campaign: { type: "boolean", description: "Apply as standing policy for all current and future PRs in this campaign" },
+						reviewers: { type: "array", items: { type: "string" }, description: "Optional preferred GitHub reviewer logins" },
+						note: { type: "string", description: "Optional concise scope or merge instructions" },
+						messageID: { type: "string", description: "Optional explicit user or question message ID; defaults to this turn" },
+						revoke: { type: "boolean", description: "Revoke active grants on the target instead of granting" },
+					},
+					additionalProperties: false,
+				},
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					const caller = await ctx.session.get({ sessionID: context.sessionID });
+					if (caller.parentID || caller.agent === LEAD || context.agent === LEAD || context.agent === ADVISOR) {
+						throw new Error("Only a top-level non-lead parent session can record user approvals.");
+					}
+					if (typeof input !== "object" || input === null) throw new Error("Expected approval arguments.");
+					const raw: {
+						scope?: unknown; pr?: unknown; prs?: unknown; campaign?: unknown;
+						reviewers?: unknown; note?: unknown; messageID?: unknown; revoke?: unknown;
+					} = input;
+					const revoke = raw.revoke === true;
+					if (!revoke && !isApprovalScope(raw.scope)) throw new Error(`scope must be one of ${APPROVAL_SCOPES.join(", ")}`);
+					if (raw.scope !== undefined && !isApprovalScope(raw.scope)) throw new Error(`scope must be one of ${APPROVAL_SCOPES.join(", ")}`);
+					const scope: ApprovalScope | undefined = isApprovalScope(raw.scope) ? raw.scope : undefined;
+					const targetModes = [raw.campaign === true, typeof raw.pr === "string" && raw.pr.trim().length > 0, Array.isArray(raw.prs) && raw.prs.length > 0].filter(Boolean).length;
+					if (targetModes !== 1) throw new Error("Specify exactly one of campaign: true, pr, or non-empty prs.");
+					const messageID = typeof raw.messageID === "string" && raw.messageID.trim() ? raw.messageID.trim() : undefined;
+					const reviewers = Array.isArray(raw.reviewers)
+						? raw.reviewers.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
+						: undefined;
+					const note = typeof raw.note === "string" && raw.note.trim() ? raw.note.trim() : undefined;
+					const turn = await verifyUserTurn(caller.id, messageID, context.signal);
+					const route = await routes();
+					const campaignID = await route.campaign(caller.id);
+
+					if (raw.campaign === true) {
+						const storageKey = `approval/campaign/${campaignID}`;
+						const leads = (await route.visible(caller.id, false)).filter((entry) => entry.sessionID !== caller.id);
+						if (revoke) {
+							const existing = decodeGrants(await ctx.storage.get(storageKey));
+							const kept = scope ? existing.filter((item) => item.scope !== scope) : [];
+							if (kept.length) await ctx.storage.set(storageKey, kept);
+							else await ctx.storage.remove(storageKey);
+							for (const entry of leads) {
+								await sendAgent(caller.id, entry.sessionID, `Campaign approval revoked (${scope ?? "all scopes"}) per ${user}'s message ${turn.messageID}: "${turn.quote}".`);
+							}
+							return { content: `Revoked campaign approval (${scope ?? "all scopes"}) and notified ${leads.length} tracked lead${leads.length === 1 ? "" : "s"}.` };
+						}
+						const grant: ApprovalGrant = {
+							id: randomUUID(),
+							campaignID,
+							originSessionID: caller.id,
+							target: "campaign",
+							scope: scope!,
+							messageID: turn.messageID,
+							turnKind: turn.kind,
+							quote: turn.quote,
+							...(reviewers?.length ? { reviewers } : {}),
+							...(note ? { note } : {}),
+							grantedAt: new Date().toISOString(),
+						};
+						const existing = decodeGrants(await ctx.storage.get(storageKey));
+						await ctx.storage.set(storageKey, upsertGrant(existing, grant));
+						for (const entry of leads) await sendAttestedApproval(entry.sessionID, caller.id, campaignID, grant, label(entry.pr));
+						return { content: `Verified campaign ${scope} approval (${turn.messageID}) saved and sent to ${leads.length} tracked lead${leads.length === 1 ? "" : "s"}.` };
+					}
+
+					const prRefs = typeof raw.pr === "string"
+						? [raw.pr.trim()]
+						: (raw.prs as unknown[]).map((item) => {
+							if (typeof item !== "string" || !item.trim()) throw new Error("Each entry in prs must be a non-empty string.");
+							return item.trim();
+						});
+					const allTracked = await watching();
+					const resolved: Tracked[] = [];
+					for (const ref of prRefs) {
+						const pr = await view(ref, caller.location.directory, context.signal);
+						const entry = allTracked.find((item) => key(item.pr) === key(pr));
+						if (!entry) throw new Error(`${label(pr)} is not tracked.`);
+						await route.assertRoute(caller.id, entry.sessionID);
+						resolved.push(entry);
+					}
+					for (const entry of resolved) {
+						const storageKey = `approval/pr/${key(entry.pr)}`;
+						if (revoke) {
+							const existing = decodeGrants(await ctx.storage.get(storageKey));
+							const kept = scope ? existing.filter((item) => item.scope !== scope) : [];
+							if (kept.length) await ctx.storage.set(storageKey, kept);
+							else await ctx.storage.remove(storageKey);
+							await sendAgent(caller.id, entry.sessionID, `Approval revoked (${scope ?? "all scopes"}) for ${label(entry.pr)} per ${user}'s message ${turn.messageID}: "${turn.quote}".`);
+							continue;
+						}
+						const grant: ApprovalGrant = {
+							id: randomUUID(),
+							campaignID,
+							originSessionID: caller.id,
+							target: key(entry.pr),
+							scope: scope!,
+							messageID: turn.messageID,
+							turnKind: turn.kind,
+							quote: turn.quote,
+							...(reviewers?.length ? { reviewers } : {}),
+							...(note ? { note } : {}),
+							grantedAt: new Date().toISOString(),
+						};
+						const existing = decodeGrants(await ctx.storage.get(storageKey));
+						await ctx.storage.set(storageKey, upsertGrant(existing, grant));
+						await sendAttestedApproval(entry.sessionID, caller.id, campaignID, grant, label(entry.pr));
+					}
+					return {
+						content: revoke
+							? `Revoked approval (${scope ?? "all scopes"}) for ${resolved.map((entry) => label(entry.pr)).join(", ")}.`
+							: `Verified ${scope} approval (${turn.messageID}) sent to ${resolved.map((entry) => label(entry.pr)).join(", ")}.`,
+					};
+				},
+			});
+			editor.add({
 				name: "status",
-				description: `List tracked PRs in this campaign. Set all:true only when ${user} asks for every campaign.`,
+				description: `List tracked PRs in this campaign with live lead, CI, panel, and approval state. Set all:true only when ${user} asks for every campaign.`,
 				input: { type: "object", properties: { all: { type: "boolean", description: "List every campaign (inventory only)" } }, additionalProperties: false },
 				options: { namespace: "shepherd", codemode: true },
 				async execute(input, context) {
 					const all = typeof input === "object" && input !== null && "all" in input && input.all === true;
 					const route = await routes();
 					const active = new Set((await tracked()).map((entry) => entry.sessionID));
+					const liveActive = await run("opencode", ["api", "get", "/api/session/active"], HOME, AbortSignal.any([context.signal, AbortSignal.timeout(5_000)]))
+						.then((output) => {
+							const parsed: { data?: { [sessionID: string]: { type: string } } } = JSON.parse(output);
+							return parsed.data ?? {};
+						})
+						.catch(() => ({} as { [sessionID: string]: { type: string } }));
+					const formatAge = (ms: number) => {
+						const mins = Math.max(0, Math.floor((Date.now() - ms) / 60_000));
+						if (mins < 60) return `${mins}m`;
+						const hours = Math.floor(mins / 60);
+						return hours < 48 ? `${hours}h${mins % 60 ? `${mins % 60}m` : ""}` : `${Math.floor(hours / 24)}d`;
+					};
 					const entries = await Promise.all(
 						(await route.visible(context.sessionID, all)).filter((entry) => active.has(entry.sessionID)).map(async (entry) => {
-							const origin = await ctx.session.get({ sessionID: entry.origin ?? entry.sessionID }).catch(() => undefined);
-							return { ...entry, originTitle: origin?.title, panel: await panel.summary(entry) };
+							const [origin, leadSession, cursorRaw, grants] = await Promise.all([
+								ctx.session.get({ sessionID: entry.origin ?? entry.sessionID }).catch(() => undefined),
+								ctx.session.get({ sessionID: entry.sessionID }).catch(() => undefined),
+								ctx.storage.get(`cursor/${key(entry.pr)}`),
+								grantsFor(entry, await route.campaign(entry.sessionID).catch(() => entry.origin ?? entry.sessionID)),
+							]);
+							const leadDir = leadSession?.location.directory;
+							const dirOk = leadDir ? Boolean(statSync(leadDir, { throwIfNoEntry: false })?.isDirectory()) : false;
+							const leadState = !leadSession
+								? "session missing"
+								: liveActive[entry.sessionID]
+									? "busy"
+									: leadSession.outcome === "interrupted"
+										? "interrupted"
+										: leadSession.time?.updated
+											? `idle (${formatAge(leadSession.time.updated)})`
+											: "idle";
+							const cursor = decodeCursor(cursorRaw);
+							const ghParts: string[] = [];
+							if (cursor) {
+								if (cursor.details?.isDraft !== undefined) ghParts.push(cursor.details.isDraft ? "draft" : "ready");
+								if (cursor.checks) ghParts.push(`CI ${cursor.checks}`);
+								if (cursor.reviewDecision) ghParts.push(`review ${cursor.reviewDecision}`);
+								if (cursor.openThreads) ghParts.push(`open threads ${cursor.openThreads.length}`);
+								if (cursor.details?.mergeable && cursor.details.mergeable !== "MERGEABLE") ghParts.push(cursor.details.mergeable.toLowerCase());
+								ghParts.push(`head ${cursor.headOid.slice(0, 7)}`);
+							}
+							const panelSummary = await panel.summary(entry, dirOk && leadDir ? { active: liveActive, cwd: leadDir, signal: context.signal } : undefined);
+							const detail = [
+								`Lead: ${leadState}; workspace ${dirOk ? "ok" : `MISSING (${leadDir ?? "unknown"})`}.`,
+								...(ghParts.length ? [`GitHub (cached): ${ghParts.join(", ")}.`] : []),
+								`Approvals: ${summarizeGrants(grants)}.`,
+								panelSummary,
+							].join(" ");
+							return { ...entry, originTitle: origin?.title, detail };
 						}),
 					);
 					const heading = all ? "All campaigns (inventory only)." : "This campaign.";
-					return { content: `${heading}\n\n${describe(entries)}\n\n${entries.map((entry) => `${label(entry.pr)}: ${entry.panel}`).join("\n")}` };
+					return { content: `${heading}\n\n${describe(entries)}\n\n${entries.map((entry) => `${label(entry.pr)}: ${entry.detail}`).join("\n")}` };
 				},
 			});
+		});
+
+		await ctx.session.hook("prompt", async (event) => {
+			const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
+			if (!session || session.parentID || session.agent === LEAD || session.agent === ADVISOR) return;
+			const quote = extractPromptText(event.prompt);
+			if (!quote) return;
+			await recordUserTurn({ sessionID: event.sessionID, messageID: event.messageID, kind: "user", quote, at: Date.now() });
+		});
+
+		await ctx.tool.hook("execute.after", async (event) => {
+			if (event.status !== "completed" || event.tool !== "question") return;
+			const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
+			if (!session || session.parentID || session.agent === LEAD || session.agent === ADVISOR) return;
+			const quote = extractQuestionAnswer(event.result);
+			if (!quote) return;
+			await recordUserTurn({ sessionID: event.sessionID, messageID: event.messageID, kind: "question", quote, at: Date.now() });
 		});
 
 		await ctx.tool.hook("execute.after", async (event) => {
@@ -489,7 +758,8 @@ export default Plugin.define({
 
 		// Reject calls from older tool snapshots too, including nested Code Mode calls.
 		await ctx.tool.hook("execute.before", async (event) => {
-			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_review_detail"].includes(event.tool)) throw new ToolError({ message: "Advisors report only to their PR lead with shepherd.review_submit." });
+			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_review_detail", "shepherd_approve"].includes(event.tool)) throw new ToolError({ message: "Advisors report only to their PR lead with shepherd.review_submit." });
+			if (event.tool === "shepherd_approve" && (event.agent === LEAD || await ownedFor(event.sessionID))) throw new ToolError({ message: "Only a top-level non-lead parent session can record user approvals." });
 			if (event.tool === "shepherd_ask" || (event.tool === "question" && (event.agent === LEAD || event.agent === ADVISOR || await ownedFor(event.sessionID)))) throw new ToolError({ message: "Do not ask the user. Send the question to the parent with shepherd.tell_origin." });
 			const command = event.tool === "shell" && typeof event.input === "object" && event.input !== null && "command" in event.input ? event.input.command : undefined;
 			if (event.tool !== INBOX_TOOL && !(typeof command === "string" && inboxCommand(command))) return;
@@ -503,18 +773,22 @@ export default Plugin.define({
 			if (owner && (event.agent === LEAD || event.agent === ADVISOR)) event.system.push({ type: "text", text: `The user is ${owner}.` });
 			if (event.agent === ADVISOR) {
 				delete event.tools.question;
-				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_review_detail", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"]) delete event.tools[name];
+				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_review_detail", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_approve"]) delete event.tools[name];
 			}
 			const owned = await ownedFor(event.sessionID);
 			if (event.agent !== LEAD && !owned) {
 				if (event.agent === ADVISOR) return;
 				const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
 				if (session && !session.parentID) event.system.push({ type: "text", text: originRules(owner ?? "the user") });
-				else if (session?.parentID) delete event.tools.shepherd_send;
+				else if (session?.parentID) {
+					delete event.tools.shepherd_send;
+					delete event.tools.shepherd_approve;
+				}
 				return;
 			}
 			delete event.tools.question;
 			delete event.tools.shepherd_ask;
+			delete event.tools.shepherd_approve;
 			if (owned && owned.sessionID !== event.sessionID && event.agent !== ADVISOR) event.system.push({ type: "text", text: SUBAGENT_RULE });
 		}
 		await ctx.session.hook("context", channelContext);
@@ -681,7 +955,10 @@ export default Plugin.define({
 						await ctx.storage.remove(`monitor/${key(entry.pr)}`);
 						await pulse(entry, snapshot);
 						if (snapshot.state === "OPEN" && snapshot.baseOid) {
-							await panel.recover(entry, { head: snapshot.headOid, base: snapshot.baseOid }, activeSessions, controller.signal);
+							await panel.recover(entry, { head: snapshot.headOid, base: snapshot.baseOid }, activeSessions, controller.signal, async (stalled, message) => {
+								const title = stalled.pr.title.trim().replace(/[\\[\]]/g, "\\$&") || label(stalled.pr);
+								await tellOrigin(stalled, `PR lead stall alert for [${title}](${stalled.pr.url}):\n\n${message}`);
+							});
 						}
 					} else await monitoringFailure(entry);
 				} catch (error) {

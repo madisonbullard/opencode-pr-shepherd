@@ -142,11 +142,19 @@ async function harness(options: Options = {}) {
 			const event = { tool: "shell", input: { command }, sessionID, status: "completed", result: { content: "Done", metadata: { exit: 0 } } };
 			for (const hook of toolHooks.get("execute.after") ?? []) await hook(event as unknown as Parameters<ToolHook>[0]);
 		},
+		async userPrompt(text: string, sessionID = "socket", messageID = "msg_user_1") {
+			const event = { sessionID, messageID, prompt: text, delivery: "queue" };
+			await sessionHooks.get("prompt")?.(event as unknown as Parameters<SessionHook>[0]);
+		},
+		async questionAnswer(answers: string[][], sessionID = "socket", messageID = "msg_q_1") {
+			const event = { tool: "question", input: {}, sessionID, messageID, id: "call_q", status: "completed", result: { content: "", metadata: { answers } } };
+			for (const hook of toolHooks.get("execute.after") ?? []) await hook(event as unknown as Parameters<ToolHook>[0]);
+		},
 		async modelContext(sessionID: string, agent?: string, kind = "context") {
 			const event = {
 				sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build",
 				system: [] as { type: "text"; text: string }[],
-				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_send: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {} },
+				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {} },
 			};
 			await sessionHooks.get(kind)!(event as unknown as Parameters<SessionHook>[0]);
 			return event;
@@ -758,8 +766,17 @@ test("an explicit recovery rearm can send a new reminder, while its tool retry c
 		app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, accepted });
 		try { await app.settled(); }
 		finally { await app.cleanup?.(); }
-		expect(app.sent).toEqual([]);
+		expect(app.sent.filter((message) => message.sessionID === "doc")).toEqual([]);
+		expect(app.sent.map((message) => message.sessionID)).toEqual(["socket"]);
+		expect(app.sent[0].text).toContain("still stalled");
 		expect(accepted.size).toBe(2);
+		// A later poll does not duplicate the parent stall alert.
+		clock.mockRestore();
+		clock = spyOn(Date, "now").mockImplementation(() => realNow() + 33 * 60_000);
+		app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, accepted });
+		try { await app.settled(); }
+		finally { await app.cleanup?.(); }
+		expect(app.sent).toEqual([]);
 	} finally { clock?.mockRestore(); tools.restore(); }
 });
 
@@ -1188,6 +1205,78 @@ test("non-lead origin subagents cannot call shepherd.send and do not see it in t
 		expect(ctx.tools).not.toHaveProperty("shepherd_send");
 		await expect(app.call("send", { sessionID: "doc", text: "Hi" }, "origin-worker", "general")).rejects.toThrow("Subagents return results");
 	} finally { await app.cleanup?.(); }
+});
+
+test("shepherd.approve verifies user prompts and question answers, supports campaign policy, and blocks unverified relays", async () => {
+	const tools = commands();
+	const pr1 = entries[0].pr;
+	const pr3 = { url: "https://github.com/acme/new/pull/3", title: "fix: new" };
+	writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then\ncase "$3" in */pull/3) printf '%s\\n' '${JSON.stringify(pr3)}';; *) printf '%s\\n' '${JSON.stringify(pr1)}';; esac\nelse\nprintf '%s\\n' '${graphql}'\nfi\n`, { mode: 0o700 });
+	const stored = new Map<string, unknown>([["pulse", Date.now()]]);
+	const app = await harness({ stored, owner: "Madison" });
+	try {
+		// Fails when no user turn has been recorded.
+		await expect(app.call("approve", { pr: pr1.url, scope: "merge" }, "socket")).rejects.toThrow("No verified Madison message");
+
+		// Real user prompt enables single-PR merge approval (which covers ready + reviewers + merge).
+		await app.userPrompt("approved, merge when atchad signs off", "socket", "msg_u1");
+		const res = await app.call("approve", { pr: pr1.url, scope: "merge", reviewers: ["atchad"], note: "squash via queue" }, "socket");
+		expect(res.content).toContain("Verified merge approval (msg_u1)");
+		expect(app.sent[0]).toMatchObject({
+			sessionID: "doc",
+			metadata: { source: "pr-shepherd-approval", authority: "user-attested", messageID: "msg_u1", scope: "merge" },
+		});
+		expect(app.sent[0].text).toContain("verified approval from Madison");
+		expect(app.sent[0].text).toContain('Madison wrote: "approved, merge when atchad signs off"');
+		expect(app.sent[0].text).toContain("Reviewers: atchad");
+		expect(app.sent[0].text).not.toContain("not approval");
+
+		// After a lead tells origin, implicit approval is blocked until a new user turn or question answer.
+		await app.call("tell_origin", { text: "Ready?" }, "doc");
+		await expect(app.call("approve", { pr: pr1.url, scope: "ready" }, "socket")).rejects.toThrow("No verified Madison message");
+
+		// Native question answer unlocks campaign standing policy and propagates to newly tracked PRs.
+		await app.questionAnswer([["Approve all through merge (Recommended)"]], "socket", "msg_q1");
+		const camp = await app.call("approve", { campaign: true, scope: "merge" }, "socket");
+		expect(camp.content).toContain("Verified campaign merge approval (msg_q1)");
+		await app.call("track", { pr: pr3.url }, "socket");
+		const handoffMsg = app.sent.find((m) => m.sessionID === app.created[0].id);
+		expect(handoffMsg?.text).toContain("Active verified campaign approvals");
+		expect(handoffMsg?.text).toContain("msg_q1");
+
+		// Revoke removes grant and notifies leads.
+		await app.userPrompt("stop auto-merging", "socket", "msg_u2");
+		const rev = await app.call("approve", { campaign: true, revoke: true }, "socket");
+		expect(rev.content).toContain("Revoked campaign approval");
+		expect(app.stored.has("approval/campaign/socket")).toBe(false);
+
+		// Leads, advisors, and subagents cannot call or see shepherd.approve.
+		expect((await app.modelContext("doc")).tools).not.toHaveProperty("shepherd_approve");
+		expect((await app.modelContext("helper", "pr-advisor")).tools).not.toHaveProperty("shepherd_approve");
+		await expect(app.call("approve", { pr: pr1.url, scope: "merge" }, "doc")).rejects.toThrow("parent session");
+		await expect(app.before("shepherd_approve", {}, "doc")).rejects.toThrow("parent session");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("shepherd.status shows live lead activity, workspace health, cached GitHub state, advisor spawns, and approvals", async () => {
+	const { stored, response } = stalledReview();
+	stored.set("approval/campaign/socket", [{
+		id: "g1", campaignID: "socket", originSessionID: "socket", target: "campaign", scope: "merge",
+		messageID: "msg_u9", turnKind: "user", quote: "merge all", reviewers: ["atchad"], grantedAt: "2026-12-03T00:00:00Z",
+	}]);
+	const tools = commands(undefined, response);
+	const app = await harness({
+		entries: [entries[0]], stored, running: new Set(["doc"]),
+		children: [{ id: "child-adv", created: Date.parse("2026-12-01T00:01Z"), updated: Date.now() }],
+	});
+	try {
+		const out = (await app.call("status", {}, "socket")).content as string;
+		expect(out).toContain("Lead: busy");
+		expect(out).toContain("workspace ok");
+		expect(out).toContain("GitHub (cached): ready, CI SUCCESS, review REVIEW_REQUIRED");
+		expect(out).toContain("Approvals: merge (campaign; msg_u9; reviewers: atchad)");
+		expect(out).toContain("0/2 reports (1 spawned, 0 running)");
+	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
 test("the owner option names the user in agent prompts and plugin messages", async () => {
