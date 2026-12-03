@@ -246,7 +246,7 @@ group("pr-lead.md", () => {
 			MARKER, "rate limiting", "Its existing findings, required checks, and human approvals still apply",
 			"shepherd.review_plan", "3–5", "new round", "The user must explicitly approve", "A draft never gets reviewers",
 			"--match-head-commit", "reports MERGED", "force: false", "Leave it archived", "Never delete a session or archive another one",
-			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", "shepherd.review_detail",
+			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", "shepherd.review_detail", "shepherd.approve", "shepherd.ready", "shepherd.merge", 'kind: "outcome"', "parent linked worktree",
 		]) expect(text).toContain(rule);
 	});
 	test("removes every worktree and Rift the PR created and drops retired channels", async () => {

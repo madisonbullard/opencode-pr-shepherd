@@ -76,15 +76,30 @@ Messages that the plugin sends are short labels with facts:
 Keep these short. Tests check size limits for the lead prompt, digests, tool
 descriptions, and fixed messages.
 
-## Questions and actionable updates
+## Questions, approvals, and actionable updates
 
-Leads never ask the user for input. They send each question, review brief,
-decision, blocker, or outcome to the parent with `shepherd.tell_origin`. The
-parent asks the user. An agent message is not approval. The plugin hides the
-`question` tool from leads and their children and blocks stale calls. A
-permission check that would ask the user denies the action instead; the lead
-sends that blocker to the parent. The plugin also hides and blocks the retired
-Plannotator Inbox.
+Leads never ask the user for input. They send each question, compact review
+scorecard, decision, blocker, or outcome to the parent with
+`shepherd.tell_origin`. Use `kind: "outcome"` for merge or close completions so
+rapid bursts coalesce into one digest (controlled by `outcomeCoalesceMs`,
+default 15 seconds).
+
+The parent uses `shepherd.approve` to record and deliver plugin-verified user
+approvals for one PR, a batch, or the whole campaign (`campaign: true`). The
+plugin verifies the user's real prompt or completed `question` answer directly
+and marks the message `authority: "user-attested"` so leads do not need to
+scrape parent sessions. A `merge` grant covers marking ready, requesting
+reviewers, and merging. Plain `shepherd.send` messages remain labeled as not
+approval. Leads can use `shepherd.ready` and `shepherd.merge` to mark ready,
+request reviewers, and merge with `--match-head-commit` in one guarded step.
+`shepherd.status` reports live lead activity, workspace health, cached GitHub
+state, live advisor spawn counts, and active approvals. `shepherd.review_detail`
+returns the full advisor report on demand so parent sessions stay compact.
+
+The plugin hides the `question` tool from leads and their children and blocks
+stale calls. A permission check that would ask the user denies the action
+instead; the lead sends that blocker to the parent. The plugin also hides and
+blocks the retired Plannotator Inbox.
 
 ## Material-change filter
 

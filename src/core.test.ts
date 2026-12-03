@@ -3,6 +3,7 @@ import {
 	createdPullRequest,
 	decodeTracked,
 	describe,
+	expandSimpleVars,
 	isPullRequestURL,
 	key,
 	parsePullRequest,
@@ -75,12 +76,24 @@ group("summary", () => {
 group("storage codecs", () => {
 	test("tracked entries round-trip and reject broken values", () => {
 		expect(decodeTracked(JSON.parse(JSON.stringify(entry)))).toEqual(entry);
+		const withTree = { ...entry, worktree: "/tmp/wt-goal" };
+		expect(decodeTracked(JSON.parse(JSON.stringify(withTree)))).toEqual(withTree);
 		const { origin: _, ...old } = entry;
 		expect(decodeTracked(old)).toEqual({ ...entry, origin: null });
 		expect(decodeTracked({ ...entry, sessionID: 1 })).toBeUndefined();
 		expect(decodeTracked({ ...entry, pr: { ...pr, number: "42" } })).toBeUndefined();
 		expect(decodeTracked("x")).toBeUndefined();
 	});
+});
+
+test("expandSimpleVars expands literal assignments without touching single quotes or command substitutions", () => {
+	expect(expandSimpleVars('u=https://github.com/o/r/pull/1; gh pr ready "$u" && gh pr edit "$u" --add-reviewer alex')).toBe(
+		'u=https://github.com/o/r/pull/1; gh pr ready "https://github.com/o/r/pull/1"; gh pr edit "https://github.com/o/r/pull/1" --add-reviewer alex',
+	);
+	expect(expandSimpleVars("url='https://github.com/o/r/pull/2'; gh pr ready ${url}; echo '$url'")).toBe(
+		"url='https://github.com/o/r/pull/2'; gh pr ready https://github.com/o/r/pull/2; echo '$url'",
+	);
+	expect(expandSimpleVars('u=$(evil); gh pr ready "$u"')).toBe('u=$(evil); gh pr ready "$u"');
 });
 
 test("describe is PR inventory without waiting or work-state claims", () => {

@@ -51,6 +51,7 @@ type Options = {
 	leadOutcome?: "succeeded" | "failed" | "interrupted";
 	childPageSize?: number;
 	owner?: string;
+	outcomeCoalesceMs?: number;
 };
 
 async function harness(options: Options = {}) {
@@ -122,7 +123,10 @@ async function harness(options: Options = {}) {
 				toolHooks.set(name, [...(toolHooks.get(name) ?? []), hook]);
 			},
 		},
-		options: options.owner === undefined ? {} : { owner: options.owner },
+		options: {
+			...(options.owner === undefined ? {} : { owner: options.owner }),
+			...(options.outcomeCoalesceMs === undefined ? {} : { outcomeCoalesceMs: options.outcomeCoalesceMs }),
+		},
 		permission: { async hook(_name: string, hook: PermissionHook) { hooks.push(hook); }, async assert({ action }: { action: string }) { assertions.push(action); if (action === deniedAction) throw new Error("Permission denied"); } },
 	};
 	// Only these plugin capabilities are used; unmocked calls should fail the test.
@@ -1276,6 +1280,135 @@ test("shepherd.status shows live lead activity, workspace health, cached GitHub 
 		expect(out).toContain("GitHub (cached): ready, CI SUCCESS, review REVIEW_REQUIRED");
 		expect(out).toContain("Approvals: merge (campaign; msg_u9; reviewers: atchad)");
 		expect(out).toContain("0/2 reports (1 spawned, 0 running)");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("shepherd.ready and shepherd.merge enforce the advisor panel and execute gh safely", async () => {
+	const tools = commands();
+	const pr = entries[0].pr;
+	const ghLog = join(state, "gh-actions.log");
+	rmSync(ghLog, { force: true });
+	const approvedGraph = JSON.stringify({
+		data: {
+			viewer: { login: "ada" },
+			p0: {
+				pullRequest: {
+					...pullRequest,
+					headRefOid: revision.head,
+					baseRefOid: revision.base,
+					reviewDecision: "APPROVED",
+					latestReviews: { nodes: [{ author: { login: "alex" }, state: "APPROVED", body: "", submittedAt: "now" }] },
+				},
+			},
+		},
+	});
+	writeFileSync(
+		join(state, "gh"),
+		`#!/bin/sh
+printf '%s\\n' "$*" >> '${ghLog}'
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then printf '%s\\n' '${JSON.stringify({ ...pr, state: "OPEN", isDraft: true, headRefOid: revision.head, baseRefOid: revision.base })}'; exit 0; fi
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf '%s\\n' '{"squashMergeAllowed":true,"rebaseMergeAllowed":false,"mergeCommitAllowed":false}'; exit 0; fi
+if [ "$1" = "api" ]; then printf '%s\\n' '${approvedGraph}'; exit 0; fi
+exit 0
+`,
+		{ mode: 0o700 },
+	);
+	const stored = new Map<string, unknown>([
+		[docCursor, baseline({ ...parse(approvedGraph, 1)[0]!, isDraft: true })],
+	]);
+	const app = await harness({ stored });
+	try {
+		// Blocked before panel completion.
+		await expect(app.call("ready", { reviewers: ["alex"] }, "doc")).rejects.toThrow("Advisor panel incomplete");
+		await expect(app.call("merge", {}, "doc")).rejects.toThrow("Advisor panel incomplete");
+		await expect(app.call("ready", {}, "socket")).rejects.toThrow("owning PR lead");
+		await expect(app.call("merge", {}, "socket")).rejects.toThrow("owning PR lead");
+
+		const reviewed = completeRound();
+		reviewed.leadSessionID = "doc";
+		reviewed.conclusion = { ...parseConclusion(conclusionInput()), finishedAt: "2026-12-01" };
+		stored.set("review/acme/docs/1", reviewed.id);
+		stored.set(`review-round/acme/docs/1/${reviewed.id}`, reviewed);
+
+		const readyOut = await app.call("ready", { reviewers: ["alex", "sam"] }, "doc");
+		expect(readyOut.content).toContain("Marked acme/docs#1 ready");
+		expect(readyOut.content).toContain("requested reviewers: alex, sam");
+		expect((stored.get(docCursor) as { expected?: { isDraft?: boolean } }).expected?.isDraft).toBe(false);
+
+		const mergeOut = await app.call("merge", {}, "doc");
+		expect(mergeOut.content).toContain("Merged acme/docs#1 (--squash");
+		const ghCalls = readFileSync(ghLog, "utf8").trim().split("\n");
+		expect(ghCalls).toContain(`pr ready ${pr.url}`);
+		expect(ghCalls).toContain(`pr edit ${pr.url} --add-reviewer alex,sam`);
+		expect(ghCalls).toContain(`pr merge ${pr.url} --squash --match-head-commit ${revision.head}`);
+
+		// Shell guard also accepts variable expansion and chained ready + reviewer request once panel passes.
+		const chained: PermissionEvent = {
+			sessionID: "doc" as PermissionEvent["sessionID"],
+			action: "shell",
+			effect: "allow",
+			resources: [`u=${pr.url}; gh pr ready "$u" && gh pr edit "$u" --add-reviewer alex`],
+		};
+		for (const hook of app.hooks) await hook(chained);
+		expect(chained.effect).toBe("allow");
+
+		// Standalone reviewer request on a draft is still blocked even with variable expansion.
+		const draftOnly: PermissionEvent = {
+			sessionID: "doc" as PermissionEvent["sessionID"],
+			action: "shell",
+			effect: "allow",
+			resources: [`u=${pr.url}; gh pr edit "$u" --add-reviewer alex`],
+		};
+		for (const hook of app.hooks) await hook(draftOnly);
+		expect(draftOnly.effect).toBe("deny");
+		expect(draftOnly.message).toContain("is a draft");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("tell_origin coalesces rapid outcome updates into one batch digest", async () => {
+	const twoDocs: Tracked[] = [
+		entries[0],
+		{ pr: { owner: "acme", repo: "web", number: 9, url: "https://github.com/acme/web/pull/9", title: "fix: web" }, sessionID: "core", origin: "socket", trackedAt: "2026-10-28" },
+	];
+	const app = await harness({ entries: twoDocs, outcomeCoalesceMs: 40 });
+	try {
+		const r1 = await app.call("tell_origin", { text: "Merged as aaa111 and cleaned up.", kind: "outcome" }, "doc");
+		const r2 = await app.call("tell_origin", { text: "Closed without merge.", kind: "outcome" }, "core");
+		expect(r1.content).toContain("Queued outcome");
+		expect(r2.content).toContain("Queued outcome");
+		expect(app.sent).toHaveLength(0);
+		expect(await until(() => app.sent.length === 1)).toBe(true);
+		expect(app.sent[0].sessionID).toBe("socket");
+		expect(app.sent[0].text).toContain("batch outcomes (2 PRs)");
+		expect(app.sent[0].text).toContain("Merged as aaa111");
+		expect(app.sent[0].text).toContain("Closed without merge.");
+	} finally { await app.cleanup?.(); }
+});
+
+test("handoff records a linked author worktree and tells the new lead to adopt it", async () => {
+	const repo = mkdtempSync(join(state, "wt-main-"));
+	const linked = join(state, "wt-linked-goal");
+	const git = (cwd: string, ...args: string[]) => {
+		const res = Bun.spawnSync(["git", ...args], { cwd });
+		if (res.exitCode !== 0) throw new Error(res.stderr.toString());
+	};
+	git(repo, "init", "-q");
+	writeFileSync(join(repo, "a.txt"), "hi\n");
+	git(repo, "add", "a.txt");
+	git(repo, "-c", "user.name=Test", "-c", "user.email=t@e.invalid", "commit", "-qm", "init");
+	git(repo, "worktree", "add", "--detach", linked, "HEAD");
+
+	const tools = commands();
+	const pr = { url: "https://github.com/acme/wt/pull/5", title: "feat: linked" };
+	writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then printf '%s\\n' '${JSON.stringify(pr)}'; else printf '%s\\n' '${graphql}'; fi\n`, { mode: 0o700 });
+	const stored = new Map<string, unknown>([["pulse", Date.now()]]);
+	const app = await harness({ stored, sessionDirectory: linked });
+	try {
+		await app.call("track", { pr: pr.url }, "socket");
+		const saved = stored.get("pr/acme/wt/5") as Tracked;
+		expect(saved.worktree).toBeTruthy();
+		expect(app.sent[0].text).toContain("Parent linked worktree:");
+		expect(app.sent[0].text).toContain("Adopt it directly");
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 

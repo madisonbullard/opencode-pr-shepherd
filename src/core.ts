@@ -15,6 +15,8 @@ export type Tracked = {
 	// The session that opened or handed over the PR. The lead sends it needed updates.
 	origin: string | null;
 	trackedAt: string;
+	// Optional linked Git worktree created by the author before handoff.
+	worktree?: string;
 };
 
 export function key(pr: Pick<PullRequest, "owner" | "repo" | "number">): string {
@@ -60,6 +62,60 @@ export function segments(command: string): string[] {
 	}
 	result.push(current);
 	return result.filter((segment) => segment.trim() !== "");
+}
+
+// Resolves simple literal shell variable assignments (e.g. u=https://...; gh pr ready "$u")
+// within one command string so guards do not reject valid commands on unexpanded "$u" tokens.
+export function expandSimpleVars(command: string): string {
+	const vars = new Map<string, string>();
+	const assign = /^([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"\\$`]*)"|'([^']*)'|([^\s"'`$]+))$/;
+	const expandSegment = (segment: string) => {
+		let out = "";
+		let quote: string | null = null;
+		for (let i = 0; i < segment.length; i++) {
+			const ch = segment[i];
+			if (quote === "'") {
+				if (ch === "'") quote = null;
+				out += ch;
+				continue;
+			}
+			if (ch === "\\" && quote === '"' && i + 1 < segment.length) {
+				out += ch + segment[++i];
+				continue;
+			}
+			if (ch === '"' || (!quote && ch === "'")) {
+				quote = quote === ch ? null : ch;
+				out += ch;
+				continue;
+			}
+			if (ch === "$") {
+				const rest = segment.slice(i + 1);
+				const braced = /^\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(rest);
+				const plain = !braced ? /^([A-Za-z_][A-Za-z0-9_]*)/.exec(rest) : null;
+				const name = braced?.[1] ?? plain?.[1];
+				if (name && vars.has(name)) {
+					out += vars.get(name)!;
+					i += braced ? braced[0].length : plain![0].length;
+					continue;
+				}
+			}
+			out += ch;
+		}
+		return out;
+	};
+	const parts = segments(command);
+	const expanded: string[] = [];
+	for (const part of parts) {
+		const trimmed = part.trim();
+		const m = assign.exec(trimmed);
+		if (m) {
+			vars.set(m[1], m[2] ?? m[3] ?? m[4] ?? "");
+			expanded.push(trimmed);
+		} else {
+			expanded.push(vars.size > 0 ? expandSegment(trimmed) : trimmed);
+		}
+	}
+	return expanded.join("; ");
 }
 
 // The PR URL from a successful `gh pr create`, wherever it is in a compound shell command.
@@ -119,6 +175,7 @@ export function decodeTracked(value: unknown): Tracked | undefined {
 		sessionID: entry.sessionID,
 		origin: typeof entry.origin === "string" ? entry.origin : null,
 		trackedAt: entry.trackedAt,
+		...(typeof entry.worktree === "string" && entry.worktree.trim() ? { worktree: entry.worktree.trim() } : {}),
 	};
 }
 

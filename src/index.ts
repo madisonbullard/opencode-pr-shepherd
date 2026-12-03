@@ -26,6 +26,7 @@ import {
 	createdPullRequest,
 	decodeTracked,
 	describe,
+	expandSimpleVars,
 	INBOX_TOOL,
 	key,
 	label,
@@ -108,6 +109,14 @@ export default Plugin.define({
 		const owner = typeof ctx.options.owner === "string" && ctx.options.owner.trim() ? ctx.options.owner.trim() : undefined;
 		const user = owner ?? "the user";
 		const users = owner ? `${owner}'s` : "the user's";
+		const outcomeCoalesceMs =
+			typeof ctx.options.outcomeCoalesceMs === "number" && Number.isFinite(ctx.options.outcomeCoalesceMs) && ctx.options.outcomeCoalesceMs >= 0
+				? ctx.options.outcomeCoalesceMs
+				: 15_000;
+		const outcomeBatches = new Map<string, {
+			items: { entry: Tracked; senderSessionID: string; title: string; text: string }[];
+			timer?: ReturnType<typeof setTimeout>;
+		}>();
 		mkdirSync(HOME, { recursive: true });
 		try {
 			pin(HOME);
@@ -255,7 +264,40 @@ export default Plugin.define({
 			if (claimed) await wake(HOME, signal);
 		}
 
-		async function attach(sessionID: string, pr: PullRequest, cwd: string, signal: AbortSignal, origin: string | null) {
+		async function flushOutcomes(originID: string) {
+			const batch = outcomeBatches.get(originID);
+			if (!batch) return;
+			if (batch.timer) clearTimeout(batch.timer);
+			outcomeBatches.delete(originID);
+			if (batch.items.length === 0) return;
+			if (batch.items.length === 1) {
+				const [only] = batch.items;
+				await tellOrigin(only.entry, `PR lead update for [${only.title}](${only.entry.pr.url}):\n\n${only.text}`, only.senderSessionID);
+				return;
+			}
+			const first = batch.items[0];
+			const body = [
+				`PR shepherd batch outcomes (${batch.items.length} PRs):`,
+				"",
+				...batch.items.map((item) => `- [${item.title}](${item.entry.pr.url}): ${item.text.replace(/\s+/g, " ").trim()}`),
+			].join("\n");
+			await tellOrigin(first.entry, body, first.senderSessionID);
+		}
+
+		async function linkedWorktree(cwd: string, signal: AbortSignal): Promise<string | undefined> {
+			try {
+				const raw = await run("git", ["rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"], cwd, AbortSignal.any([signal, AbortSignal.timeout(5_000)]));
+				const [gitDir, commonDir, top] = raw.trim().split("\n");
+				if (!gitDir || !commonDir || !top) return undefined;
+				const abs = (part: string) => (part.startsWith("/") ? part : join(cwd, part));
+				if (same(abs(gitDir), abs(commonDir))) return undefined;
+				return realpathSync(top);
+			} catch {
+				return undefined;
+			}
+		}
+
+		async function attach(sessionID: string, pr: PullRequest, cwd: string, signal: AbortSignal, origin: string | null, worktree?: string) {
 			const entries = await watching();
 			const other = entries.find((entry) => entry.sessionID === sessionID && key(entry.pr) !== key(pr));
 			if (other) throw new Error(`This session already tracks ${label(other.pr)}. Untrack it first: one PR per session.`);
@@ -270,6 +312,7 @@ export default Plugin.define({
 				sessionID,
 				origin: origin ?? previous?.origin ?? null,
 				trackedAt: previous?.trackedAt ?? new Date().toISOString(),
+				...(worktree ?? previous?.worktree ? { worktree: worktree ?? previous?.worktree } : {}),
 			});
 			await ctx.storage.remove(`closed/${key(pr)}`);
 			// The PR is tracked now. A poller that cannot start must not undo the takeover.
@@ -329,12 +372,16 @@ export default Plugin.define({
 				await ctx.session.remove?.({ sessionID: lead.id }).catch(() => {});
 				throw new Error(`Could not archive new PR lead ${lead.id}; no task was sent. ${error instanceof Error ? error.message : String(error)}`);
 			}
-			await attach(lead.id, pr, cwd, signal, from.id);
+			const authorWorktree = await linkedWorktree(cwd, signal);
+			await attach(lead.id, pr, cwd, signal, from.id, authorWorktree);
 			const campaignGrants = decodeGrants(await ctx.storage.get(`approval/campaign/${from.id}`));
 			const policySection = campaignGrants.length
 				? `\n\nActive verified campaign approvals:\n${campaignGrants.map((grant) => formatAttestedApproval(grant, user, label(pr))).join("\n\n")}`
 				: "";
-			await sendAgent(from.id, lead.id, `You now own ${label(pr)} (${pr.url}). Follow "Taking over a PR".\n\nSummary from the parent:\n${context || "(none; read the PR description and commits)"}${policySection}`);
+			const worktreeSection = authorWorktree
+				? `\n\nParent linked worktree: ${authorWorktree}. Adopt it directly if clean and at the PR head (and record it for post-merge cleanup), instead of creating a second worktree.`
+				: "";
+			await sendAgent(from.id, lead.id, `You now own ${label(pr)} (${pr.url}). Follow "Taking over a PR".\n\nSummary from the parent:\n${context || "(none; read the PR description and commits)"}${worktreeSection}${policySection}`);
 			return lead.id;
 		}
 
@@ -379,14 +426,19 @@ export default Plugin.define({
 				description: "PR lead only: send the parent a question, decision, blocker, or outcome. Never a status or no-change note.",
 				input: {
 					type: "object",
-					properties: { text: { type: "string", description: "The message, led by the decision or new fact" } },
+					properties: {
+						text: { type: "string", description: "The message, led by the decision or new fact" },
+						kind: { type: "string", enum: ["decision", "blocker", "outcome"], description: "Use 'outcome' for merge/close completions so rapid bursts batch cleanly" },
+					},
 					required: ["text"],
 					additionalProperties: false,
 				},
 				options: { namespace: "shepherd", codemode: true },
 				async execute(input, context) {
-					const text = typeof input === "object" && input !== null && "text" in input ? input.text : undefined;
+					const raw: { text?: unknown; kind?: unknown } = typeof input === "object" && input !== null ? input : {};
+					const text = raw.text;
 					if (typeof text !== "string" || text.trim() === "") throw new Error("text must be a non-empty string");
+					const kind = raw.kind === "outcome" || raw.kind === "blocker" || raw.kind === "decision" ? raw.kind : "decision";
 					const entry = await ownedFor(context.sessionID);
 					if (!entry) throw new Error("This session tracks no PR.");
 					if (!entry.origin) throw new Error(`${label(entry.pr)} has no originating session to tell.`);
@@ -396,9 +448,106 @@ export default Plugin.define({
 						.trim()
 						.replace(new RegExp(`^(?:\\[[^\\n]*?\\]\\(${escapedUrl}\\)|${escapedUrl})\\s*(?:[:—–-]+\\s*)?`), "")
 						.trim() || text.trim();
+					if (kind === "outcome" && outcomeCoalesceMs > 0) {
+						let batch = outcomeBatches.get(entry.origin);
+						if (!batch) {
+							batch = { items: [] };
+							outcomeBatches.set(entry.origin, batch);
+						}
+						batch.items.push({ entry, senderSessionID: context.sessionID, title, text: cleaned });
+						if (!batch.timer) {
+							const originID = entry.origin;
+							batch.timer = setTimeout(() => void flushOutcomes(originID), outcomeCoalesceMs);
+						}
+						return { content: `Queued outcome for session ${entry.origin}.` };
+					}
 					const sent = await tellOrigin(entry, `PR lead update for [${title}](${entry.pr.url}):\n\n${cleaned}`, context.sessionID);
 					if (!sent) throw new Error(`Could not reach session ${entry.origin}; see the shepherd error log.`);
 					return { content: `Sent to session ${entry.origin}.` };
+				},
+			});
+			editor.add({
+				name: "ready",
+				description: "PR lead only: mark this PR ready after the advisor panel passes and optionally request reviewers in one step.",
+				input: {
+					type: "object",
+					properties: {
+						reviewers: { type: "array", items: { type: "string" }, description: "Optional GitHub reviewer logins to request after marking ready" },
+					},
+					additionalProperties: false,
+				},
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					const session = await ctx.session.get({ sessionID: context.sessionID });
+					const entry = await ownedFor(context.sessionID);
+					if (!entry || session.id !== entry.sessionID || session.agent !== LEAD) {
+						throw new Error("Only the owning PR lead can call shepherd.ready.");
+					}
+					const raw: { reviewers?: unknown } = typeof input === "object" && input !== null ? input : {};
+					const reviewers = Array.isArray(raw.reviewers)
+						? raw.reviewers.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
+						: [];
+					const problems = await panel.problems(entry, session.location.directory, context.signal);
+					if (problems.length) throw new Error(`Advisor panel incomplete: ${problems.join("; ")}. Finish the advisor panel first.`);
+					const stateView: { isDraft?: unknown } = JSON.parse(await run("gh", ["pr", "view", entry.pr.url, "--json", "isDraft"], session.location.directory, context.signal));
+					const actions: string[] = [];
+					if (stateView.isDraft === true) {
+						await run("gh", ["pr", "ready", entry.pr.url], session.location.directory, context.signal);
+						actions.push(`Marked ${label(entry.pr)} ready`);
+						const cursor = decodeCursor(await ctx.storage.get(`cursor/${key(entry.pr)}`));
+						if (cursor) {
+							await ctx.storage.set(`cursor/${key(entry.pr)}`, {
+								...cursor,
+								expected: { ...cursor.expected, isDraft: false },
+								pending: cursor.pending.filter((item) => item.text !== "PR marked ready for review"),
+							});
+						}
+					} else {
+						actions.push(`${label(entry.pr)} was already ready`);
+					}
+					if (reviewers.length > 0) {
+						await run("gh", ["pr", "edit", entry.pr.url, "--add-reviewer", reviewers.join(",")], session.location.directory, context.signal);
+						actions.push(`requested reviewers: ${reviewers.join(", ")}`);
+					}
+					return { content: `${actions.join("; ")}.` };
+				},
+			});
+			editor.add({
+				name: "merge",
+				description: "PR lead only: merge this PR with --match-head-commit after verifying the advisor panel, reviews, threads, and checks.",
+				input: {
+					type: "object",
+					properties: {
+						method: { type: "string", enum: ["squash", "rebase", "merge"], description: "Merge method; auto-detected from repo settings when omitted" },
+						auto: { type: "boolean", description: "Use --auto when only pending required checks remain" },
+					},
+					additionalProperties: false,
+				},
+				options: { namespace: "shepherd", codemode: true },
+				async execute(input, context) {
+					const session = await ctx.session.get({ sessionID: context.sessionID });
+					const entry = await ownedFor(context.sessionID);
+					if (!entry || session.id !== entry.sessionID || session.agent !== LEAD) {
+						throw new Error("Only the owning PR lead can call shepherd.merge.");
+					}
+					const raw: { method?: unknown; auto?: unknown } = typeof input === "object" && input !== null ? input : {};
+					const auto = raw.auto === true;
+					const [snapshot] = await snapshots([entry.pr], session.location.directory, context.signal);
+					if (!snapshot) throw new Error(`GitHub returned no data for ${label(entry.pr)}.`);
+					const panelProblems = await panel.problems(entry, session.location.directory, context.signal, snapshot.headOid);
+					if (panelProblems.length) throw new Error(`Advisor panel incomplete: ${panelProblems.join("; ")}. Finish the advisor panel first.`);
+					const problems = mergeProblems(snapshot, auto);
+					if (problems.length) throw new Error(`${label(entry.pr)} is not ready: ${problems.join("; ")}.`);
+					let method: "squash" | "rebase" | "merge";
+					if (raw.method === "squash" || raw.method === "rebase" || raw.method === "merge") {
+						method = raw.method;
+					} else {
+						const repo = JSON.parse(await run("gh", ["repo", "view", `${entry.pr.owner}/${entry.pr.repo}`, "--json", "squashMergeAllowed,rebaseMergeAllowed,mergeCommitAllowed"], session.location.directory, context.signal).catch(() => "{}"));
+						method = repo.squashMergeAllowed !== false ? "squash" : repo.rebaseMergeAllowed ? "rebase" : "merge";
+					}
+					const args = ["pr", "merge", entry.pr.url, `--${method}`, "--match-head-commit", snapshot.headOid, ...(auto ? ["--auto"] : [])];
+					await run("gh", args, session.location.directory, context.signal);
+					return { content: `${auto ? "Auto-merge enabled for" : "Merged"} ${label(entry.pr)} (--${method}, head ${snapshot.headOid.slice(0, 7)}).` };
 				},
 			});
 			editor.add({
@@ -758,7 +907,7 @@ export default Plugin.define({
 
 		// Reject calls from older tool snapshots too, including nested Code Mode calls.
 		await ctx.tool.hook("execute.before", async (event) => {
-			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_review_detail", "shepherd_approve"].includes(event.tool)) throw new ToolError({ message: "Advisors report only to their PR lead with shepherd.review_submit." });
+			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_review_detail", "shepherd_approve", "shepherd_ready", "shepherd_merge"].includes(event.tool)) throw new ToolError({ message: "Advisors report only to their PR lead with shepherd.review_submit." });
 			if (event.tool === "shepherd_approve" && (event.agent === LEAD || await ownedFor(event.sessionID))) throw new ToolError({ message: "Only a top-level non-lead parent session can record user approvals." });
 			if (event.tool === "shepherd_ask" || (event.tool === "question" && (event.agent === LEAD || event.agent === ADVISOR || await ownedFor(event.sessionID)))) throw new ToolError({ message: "Do not ask the user. Send the question to the parent with shepherd.tell_origin." });
 			const command = event.tool === "shell" && typeof event.input === "object" && event.input !== null && "command" in event.input ? event.input.command : undefined;
@@ -773,11 +922,13 @@ export default Plugin.define({
 			if (owner && (event.agent === LEAD || event.agent === ADVISOR)) event.system.push({ type: "text", text: `The user is ${owner}.` });
 			if (event.agent === ADVISOR) {
 				delete event.tools.question;
-				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_review_detail", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_approve"]) delete event.tools[name];
+				for (const name of ["shepherd_review_plan", "shepherd_review_recovery", "shepherd_review_status", "shepherd_review_finish", "shepherd_review_detail", "shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack", "shepherd_approve", "shepherd_ready", "shepherd_merge"]) delete event.tools[name];
 			}
 			const owned = await ownedFor(event.sessionID);
 			if (event.agent !== LEAD && !owned) {
 				if (event.agent === ADVISOR) return;
+				delete event.tools.shepherd_ready;
+				delete event.tools.shepherd_merge;
 				const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);
 				if (session && !session.parentID) event.system.push({ type: "text", text: originRules(owner ?? "the user") });
 				else if (session?.parentID) {
@@ -811,11 +962,12 @@ export default Plugin.define({
 				event.message = "PR shepherd routing guard: use shepherd.send or shepherd.tell_origin, not session API writes.";
 				return;
 			}
-			const commands = event.resources.flatMap(segments);
+			const commands = event.resources.flatMap((resource) => segments(expandSimpleVars(resource)));
 			const ready = commands.flatMap((command) => {
 				const request = readyCommand(command);
 				return request ? [request] : [];
 			});
+			const readiedInCommand = new Set<string>();
 			for (const request of ready) {
 				if (request.type === "api") {
 					event.effect = "deny";
@@ -829,13 +981,15 @@ export default Plugin.define({
 					const args = ["pr", "view", ...(target ? [target] : []), ...(request.repo ? ["--repo", request.repo] : []), "--json", "url,title"];
 					const pr = parsePullRequest(await run("gh", args, session.location.directory, signal));
 					const entry = (await watching()).find((entry) => key(entry.pr) === key(pr));
-					if (!entry) continue;
-					const problems = await panel.problems(entry, session.location.directory, signal);
-					if (problems.length) {
-						event.effect = "deny";
-						event.message = `PR shepherd advisor panel guard: ${problems.join("; ")}. Finish the advisor panel first.`;
-						return;
+					if (entry) {
+						const problems = await panel.problems(entry, session.location.directory, signal);
+						if (problems.length) {
+							event.effect = "deny";
+							event.message = `PR shepherd advisor panel guard: ${problems.join("; ")}. Finish the advisor panel first.`;
+							return;
+						}
 					}
+					readiedInCommand.add(pr.url);
 				} catch (error) {
 					event.effect = "deny";
 					event.message = `PR shepherd advisor panel guard: could not verify readiness: ${error instanceof Error ? error.message : String(error)}`;
@@ -861,7 +1015,7 @@ export default Plugin.define({
 					const signal = AbortSignal.timeout(30_000);
 					const args = ["pr", "view", ...(target ? [target] : []), "--json", "url,isDraft"];
 					const view: { url?: unknown; isDraft?: unknown } = JSON.parse(await run("gh", args, session.location.directory, signal));
-					if (view.isDraft === true) {
+					if (view.isDraft === true && !readiedInCommand.has(String(view.url))) {
 						return block(`${String(view.url)} is a draft. Mark it ready first with \`gh pr ready ${String(view.url)}\`, then request reviewers.`);
 					}
 					const entry = (await watching()).find((entry) => entry.pr.url === view.url);
@@ -1076,8 +1230,9 @@ export default Plugin.define({
 
 		const timer = setInterval(() => void tick(), POLL_MS);
 		void tick();
-		return () => {
+		return async () => {
 			clearInterval(timer);
+			for (const originID of [...outcomeBatches.keys()]) await flushOutcomes(originID);
 			controller.abort();
 		};
 	},
