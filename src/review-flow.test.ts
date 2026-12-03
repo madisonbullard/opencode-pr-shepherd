@@ -554,5 +554,8 @@ test("review sessions cannot ask the user or write to GitHub; other sessions are
 		expect((await probe(sessionID, "allow", "gh api graphql -f query='query { viewer { login } }'")).handled).toBe(false);
 	}
 	expect((await probe("other", "ask")).handled).toBe(false);
+	const early = { sessionID: "not-yet-registered", agent: "pr-review-finder", action: "external_directory", effect: "ask", resources: ["/outside"] };
+	expect(await app.flow.guard(early)).toBe(true);
+	expect(early.effect).toBe("deny");
 	expect((await probe("other", "allow", "git push")).handled).toBe(false);
 });

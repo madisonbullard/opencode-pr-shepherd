@@ -260,7 +260,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		}
 	}
 
-	async function post(run: Run, review: Review, abort: AbortSignal) {
+	async function post(run: Run, review: Review, abort: AbortSignal, sessionID: string) {
 		const key = prKey(run);
 		return serial(`pr-shepherd:review-post:${key}`, async () => {
 			if ((await load(run))?.reviewed === run.head) return { content: `The review of ${run.head.slice(0, 7)} is already recorded. Stop.` };
@@ -278,7 +278,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 			if (run.dryRun) {
 				const file = reportPath(home, run);
 				mkdirSync(dirname(file), { recursive: true });
-				writeFileSync(file, renderReport(run, rendered));
+				writeFileSync(file, renderReport(run, rendered, sessionID));
 				result = `Dry run: wrote ${rendered.event} review with ${rendered.comments.length} inline comments to ${file}. Nothing was posted.`;
 			} else {
 				const existing: unknown = JSON.parse(await gh(["api", "--paginate", "--slurp", `repos/${run.owner}/${run.repo}/pulls/${run.number}/reviews`], 120_000));
@@ -352,7 +352,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 			const session = await ctx.session.get({ sessionID: context.sessionID });
 			const record = session.agent === REVIEWER && !session.parentID ? decodeRecord(await ctx.storage.get(`${SESSION}${session.id}`)) : undefined;
 			if (!record) throw new Error("Only a pr-reviewer session that the shepherd started for a PR can post a review.");
-			return post(record.run, parseReview(input), context.signal);
+			return post(record.run, parseReview(input), context.signal, session.id);
 		},
 	};
 
@@ -410,11 +410,13 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 	}
 
 	// Review sessions never ask the user and never write to GitHub except through the post tool.
-	async function guard(event: { sessionID: string; action: string; effect: string; resources: readonly string[]; message?: string }): Promise<boolean> {
+	async function guard(event: { sessionID: string; agent?: string; action: string; effect: string; resources: readonly string[]; message?: string }): Promise<boolean> {
 		const reason = event.action === "shell" ? event.resources.map(reviewerWrite).find(Boolean) : undefined;
 		if (event.effect !== "ask" && !reason) return false;
-		const top = await deps.root(event.sessionID).catch(() => undefined);
-		if (!top || !decodeRecord(await ctx.storage.get(`${SESSION}${top}`))) return false;
+		if (!event.agent || !REVIEW_AGENTS.includes(event.agent)) {
+			const top = await deps.root(event.sessionID).catch(() => undefined);
+			if (!top || !decodeRecord(await ctx.storage.get(`${SESSION}${top}`))) return false;
+		}
 		event.effect = "deny";
 		event.message = reason ? `PR shepherd review guard: ${reason} is blocked. A review session writes to GitHub only through shepherd.review_request_post.` : "Review sessions do not ask the user. Skip the action or report it as not checked.";
 		return true;

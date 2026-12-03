@@ -244,11 +244,12 @@ export function renderReview(review: Review, head: string, diff: ReadonlyMap<str
 	};
 }
 
-export function renderReport(run: Run, rendered: Rendered): string {
+export function renderReport(run: Run, rendered: Rendered, sessionID?: string): string {
 	return [
 		`# Review${run.dryRun ? " (dry run, nothing posted)" : ""}: ${label(run)}`,
 		"",
 		`- PR: ${run.url}`,
+		...(sessionID ? [`- OpenCode session: \`${sessionID}\``] : []),
 		`- Head: ${run.head}`,
 		`- Base: ${run.base}`,
 		`- Since: ${run.last ?? "whole PR"}`,
