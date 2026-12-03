@@ -21,8 +21,16 @@ export type Tool = Parameters<Editor["add"]>[0];
 type Rules = { review: string; voice: string };
 const AGENTS = fileURLToPath(new URL("../agents", import.meta.url));
 
+// A start that fails before it makes any clone or session. It is not a review failure.
+class NotStarted extends Error {}
 // The server loads agent files at start. A file added later is missing until OpenCode restarts.
-class MissingAgents extends Error {}
+class MissingAgents extends NotStarted {}
+class LookupFailed extends NotStarted {}
+
+// A real "not found" is the tagged AgentNotFoundError. Anything else (a timeout, an abort, a
+// location that is still loading) says nothing about whether the agent exists.
+const notFound = (error: unknown) => typeof error === "object" && error !== null && "_tag" in error && error._tag === "AgentNotFoundError";
+const text = (error: unknown) => (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string" ? error.message : String(error));
 
 type Task = { run: Run; rules: Rules };
 
@@ -36,6 +44,8 @@ export type Deps = {
 	// True while the session or one of its children works.
 	busy: (sessionID: string) => Promise<boolean>;
 	signal: AbortSignal;
+	// Wait between agent lookup tries. Tests set 0.
+	retryMs?: number;
 };
 
 function decodeRecord(value: unknown): Task | undefined {
@@ -114,15 +124,44 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		await update(running.run, (state) => state && afterEnd(state, outcome));
 	}
 
-	async function requireAgents() {
+	// Asks the plugin API three times, then the local `opencode api` command. Only a not-found answer means missing.
+	type Model = Awaited<ReturnType<typeof ctx.agent.get>>["data"]["model"];
+	async function exists(agentID: string): Promise<{ model?: Model } | false> {
+		let last: unknown;
+		for (let attempt = 0; attempt < 3; attempt++) {
+			try {
+				return { model: (await ctx.agent.get({ agentID, location: { directory: home } })).data.model };
+			} catch (error) {
+				if (notFound(error)) return false;
+				last = error;
+				if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, deps.retryMs ?? 500));
+			}
+		}
+		try {
+			const output = await deps.run("opencode", ["api", "get", `/api/agent/${encodeURIComponent(agentID)}?directory=${encodeURIComponent(home)}`], home, within(15_000));
+			const model: Model | undefined = (() => { try { return JSON.parse(output).data?.model; } catch { return undefined; } })();
+			return { model };
+		} catch (error) {
+			if (/\b404\b|AgentNotFoundError/.test(text(error))) return false;
+			throw new LookupFailed(`Could not check whether agent ${agentID} exists. The plugin API said: ${text(last)}. The opencode command said: ${text(error)}. No review started and no failure was counted. The next pulse tries again.`);
+		}
+	}
+
+	async function requireAgents(): Promise<Model | undefined> {
 		const missing: string[] = [];
-		for (const agentID of REVIEW_AGENTS) await ctx.agent.get({ agentID, location: { directory: home } }).catch(() => { missing.push(agentID); });
+		let model: Model | undefined;
+		for (const agentID of REVIEW_AGENTS) {
+			const found = await exists(agentID);
+			if (!found) missing.push(agentID);
+			else if (agentID === REVIEWER) model = found.model;
+		}
 		if (missing.length) throw new MissingAgents(`Agent not found: ${missing.join(", ")}. Link the file${missing.length > 1 ? "s" : ""} and restart OpenCode: ${missing.map((name) => `ln -s ${join(AGENTS, `${name}.md`)} ~/.config/opencode/agents/${name}.md`).join("; ")}. No review started and no failure was counted.`);
+		return model;
 	}
 
 	type Options = { dryRun: boolean; full: boolean };
 	async function start(candidate: Candidate, state: State, options: Options): Promise<string> {
-		await requireAgents();
+		const model = await requireAgents();
 		// An already reviewed head has no new range, so a repeat review covers the whole PR.
 		const last = !options.full && state.reviewed && state.reviewed !== candidate.head ? state.reviewed : undefined;
 		const run: Run = { ...candidate, ...(last ? { last } : {}), dryRun: options.dryRun };
@@ -131,8 +170,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		try {
 			tree = await prepare(run);
 			const changed = (await files(run)).map((file) => file.filename);
-			const profile = await ctx.agent.get({ agentID: REVIEWER, location: { directory: tree } });
-			const session = await ctx.session.create({ title: `Review ${label(run)}: ${run.title}`, agent: REVIEWER, model: profile.data.model, location: { directory: tree } });
+			const session = await ctx.session.create({ title: `Review ${label(run)}: ${run.title}`, agent: REVIEWER, model, location: { directory: tree } });
 			sessionID = session.id;
 			// OpenCode V2 has no archive field in its create call. Use the authenticated API command.
 			await deps.run("opencode", ["api", "patch", `/api/session/${session.id}`, "--data", JSON.stringify({ archived: true })], home, within(30_000));
@@ -217,7 +255,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 				if (await launch(next, { dryRun: cfg.dryRun, full: false, force: false })) return;
 			} catch (error) {
 				deps.report(`could not start the review of ${label(next)}`, error);
-				if (error instanceof MissingAgents) return;
+				if (error instanceof NotStarted) return;
 			}
 		}
 	}

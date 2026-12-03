@@ -21,7 +21,7 @@ const finding = (extra: object = {}) => ({ path: "src/a.ts", line: 2, severity: 
 
 type Handler = (command: string, args: readonly string[]) => string | undefined;
 
-function setup(options: { nodes?: object[]; settings?: object; handler?: Handler; busy?: boolean; gone?: Set<string>; reviewed?: string; noInterrupt?: boolean; denyPermission?: boolean; missingAgents?: string[] } = {}) {
+function setup(options: { nodes?: object[]; settings?: object; handler?: Handler; busy?: boolean; gone?: Set<string>; reviewed?: string; noInterrupt?: boolean; denyPermission?: boolean; missingAgents?: string[]; agentError?: (agentID: string, attempt: number) => unknown } = {}) {
 	const home = mkdtempSync(join(root, "home-"));
 	const stored = new Map<string, unknown>();
 	const calls: string[] = [];
@@ -31,6 +31,7 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 	const sent: { sessionID: string; text: string }[] = [];
 	const interrupted: string[] = [];
 	const asserted: string[] = [];
+	const agentTries = new Map<string, number>();
 	const sessions = new Map<string, { id: string; agent: string; parentID?: string }>();
 	const state = { head: sha("a"), prState: "OPEN", nodes: options.nodes ?? [pr(1)], reviews: "[[]]", rejectComments: false, archiveFails: false, busy: options.busy ?? false };
 	const run = async (command: string, args: readonly string[]) => {
@@ -59,14 +60,14 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 			async remove(name: string) { stored.delete(name); },
 			async scan({ prefix }: { prefix: string }) { return { entries: [...stored].filter(([name]) => name.startsWith(prefix)).map(([name, value]) => ({ key: name, value })) }; },
 		},
-		agent: { async get({ agentID }: { agentID: string }) { if (options.missingAgents?.includes(agentID)) throw new Error(`Agent not found: ${agentID}`); return { data: { model: { providerID: "p", id: "m" } } }; } },
+		agent: { async get({ agentID }: { agentID: string }) { const attempt = agentTries.set(agentID, (agentTries.get(agentID) ?? 0) + 1).get(agentID)!; const failure = options.agentError?.(agentID, attempt); if (failure) throw failure; if (options.missingAgents?.includes(agentID)) throw Object.assign(new Error(`Agent not found: ${agentID}`), { _tag: "AgentNotFoundError", agentID }); return { data: { model: { providerID: "p", id: "m" } } }; } },
 		session: {
 			async get({ sessionID }: { sessionID: string }) {
 				const session = sessions.get(sessionID);
 				if (!session) throw new Error("missing");
 				return session;
 			},
-			async create(input: { title: string; agent: string; location: { directory: string } }) {
+			async create(input: { title: string; agent: string; model?: object; location: { directory: string } }) {
 				const session = { id: `ses_${created.length + 1}`, ...input };
 				created.push(session);
 				sessions.set(session.id, session);
@@ -83,13 +84,13 @@ function setup(options: { nodes?: object[]; settings?: object; handler?: Handler
 		home, run, report: (message, error) => errors.push(`${message}: ${error instanceof Error ? error.message : String(error)}`),
 		root: async (sessionID) => sessions.get(sessionID)?.parentID ?? sessionID,
 		gone: async (sessionID) => !sessions.has(sessionID) || (options.gone?.has(sessionID) ?? false),
-		busy: async () => state.busy, signal: new AbortController().signal,
+		busy: async () => state.busy, signal: new AbortController().signal, retryMs: 0,
 	});
 	const execute = (input: object, sessionID: string) => flow.tool.execute(input, { sessionID, signal: AbortSignal.timeout(2000) } as Parameters<typeof flow.tool.execute>[1]);
 	const executeStart = (input: object, sessionID = "owner") => flow.startTool.execute(input, { sessionID, agent: sessions.get(sessionID)?.agent, messageID: "msg", id: "call", signal: AbortSignal.timeout(2000) } as Parameters<typeof flow.startTool.execute>[1]);
 	sessions.set("owner", { id: "owner", agent: "build" });
 	const child = (id: string, agent: string, parentID = "ses_1") => sessions.set(id, { id, agent, parentID });
-	return { flow, executeStart, state, stored, calls, payloads, created, removed, sent, interrupted, asserted, errors, home, execute, child, sessions };
+	return { flow, executeStart, state, stored, calls, payloads, created, removed, sent, interrupted, asserted, agentTries, errors, home, execute, child, sessions };
 }
 
 test("a pulse starts one review for the oldest request, in a new worktree, with an archived reviewer session", async () => {
@@ -347,6 +348,40 @@ test("a missing agent file fails fast with the fix, starts nothing, and counts n
 	expect(decodeState(app.stored.get(key(1)))?.failed).toBeUndefined();
 	const stages = setup({ nodes: [], missingAgents: ["pr-review-writer", "pr-review-skeptic"] });
 	await expect(stages.executeStart({ pr: url(1) })).rejects.toThrow("pr-review-skeptic, pr-review-writer");
+});
+
+const aborted = () => new DOMException("The operation was aborted", "AbortError");
+
+test("a transient agent lookup error is retried and the start goes on", async () => {
+	const app = setup({ nodes: [], agentError: (_id, attempt) => (attempt < 3 ? aborted() : undefined) });
+	const result = await app.executeStart({ pr: url(1) });
+	expect(result.content).toContain("Started review session");
+	expect(app.agentTries.get("pr-reviewer")).toBe(3);
+	expect(app.created[0]).toMatchObject({ model: { providerID: "p", id: "m" } });
+	expect(app.calls.some((call) => call.startsWith("opencode api get /api/agent"))).toBe(false);
+});
+
+test("when the plugin API keeps failing, the opencode command decides: found starts, 404 is missing", async () => {
+	const found = setup({ nodes: [], agentError: () => aborted(), handler: (command, args) => (command === "opencode" && args[2]?.startsWith("/api/agent/") ? JSON.stringify({ data: { model: { providerID: "q", id: "n" } } }) : undefined) });
+	await found.executeStart({ pr: url(1) });
+	expect(found.agentTries.get("pr-reviewer")).toBe(3);
+	expect(found.calls).toContain(`opencode api get /api/agent/pr-reviewer?directory=${encodeURIComponent(found.home)}`);
+	expect(found.created).toHaveLength(1);
+	expect(found.created[0]).toMatchObject({ model: { providerID: "q", id: "n" } });
+	const gone = setup({ nodes: [], agentError: () => aborted(), handler: (command, args) => { if (command === "opencode" && args[2]?.startsWith("/api/agent/pr-review-writer")) throw new Error("HTTP 404 Not Found"); if (command === "opencode" && args[2]?.startsWith("/api/agent/")) return "{}"; } });
+	await expect(gone.executeStart({ pr: url(1) })).rejects.toThrow("Agent not found: pr-review-writer.");
+});
+
+test("a lookup that fails for another reason surfaces the real errors, starts nothing, and counts no failure", async () => {
+	const app = setup({ nodes: [pr(1)], agentError: () => aborted(), handler: (command, args) => { if (command === "opencode" && args[2]?.startsWith("/api/agent/")) throw new Error("connection refused"); } });
+	await expect(app.executeStart({ pr: url(1) })).rejects.toThrow(/Could not check whether agent pr-reviewer exists\. The plugin API said: The operation was aborted\. The opencode command said: connection refused\./);
+	expect(app.calls.some((call) => call.includes("repo clone") || call.includes("worktree"))).toBe(false);
+	expect(app.created).toHaveLength(0);
+	expect(decodeState(app.stored.get(key(1)))?.failed).toBeUndefined();
+	await app.flow.pulse();
+	expect(app.errors).toHaveLength(1);
+	expect(app.errors[0]).toContain("Could not check whether agent pr-reviewer exists");
+	expect(decodeState(app.stored.get(key(1)))?.failed).toBeUndefined();
 });
 
 test("only the owner's normal top-level chat can start a review, for an open PR and with permission", async () => {

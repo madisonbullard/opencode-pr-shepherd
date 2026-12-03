@@ -142,7 +142,10 @@ refuses. A manual start ignores the failure limit for a head.
 
 Before any start, the plugin checks that the four review agents exist. OpenCode
 loads agent files when it starts, so a file linked later is missing until you
-restart it. A missing agent fails the start at once with the `ln -s` fix. No
+restart it. Only a real "agent not found" answer counts as missing. A timeout or
+abort is tried three times, then checked with `opencode api get /api/agent/<id>`.
+If that also fails, the start stops with both error messages. A missing agent
+fails the start at once with the `ln -s` fix. No
 clone or session is made, and the attempt does not count as a failure.
 
 ### Agents
