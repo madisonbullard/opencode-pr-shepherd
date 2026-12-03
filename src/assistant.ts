@@ -99,6 +99,7 @@ function overlap(event: AssistantEvent, model: Repos): string[] | undefined {
 export function judge(event: AssistantEvent, model: Repos | undefined): Judged | undefined {
 	const shared = model && overlap(event, model);
 	if (shared) return { event, reason: shared.length ? `You recently worked on ${shared.slice(0, 4).join(", ")} in ${event.repo}.` : `You recently worked in ${event.repo}.` };
+	if (event.kind === "review_posted") return { event, reason: "A new GitHub review is ready for the owner to read." };
 	if (event.kind === "understanding_change") return { event, reason: "It changes how a system works." };
 	return undefined;
 }

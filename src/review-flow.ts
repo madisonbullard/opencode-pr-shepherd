@@ -275,6 +275,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 			const diff = new Map(changed.map((file) => [file.filename, diffLines(file.patch ?? "")]));
 			let rendered = renderReview(review, run.head, diff);
 			let result: string;
+			let newlyPosted = false;
 			if (run.dryRun) {
 				const file = reportPath(home, run);
 				mkdirSync(dirname(file), { recursive: true });
@@ -301,16 +302,18 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 					} finally {
 						rmSync(file, { force: true });
 					}
+					newlyPosted = true;
 				}
 				result = posted
 					? `A review of ${run.head.slice(0, 7)} is already on GitHub. It was not posted again.`
 					: `Posted a ${rendered.event} review on ${run.url} with ${rendered.comments.length} inline comments.`;
 			}
 			await update(run, (state) => ({ ...(state ?? { requestedAt: Date.now() }), reviewed: run.head }));
-			await emitAssistantEvent(ctx.storage, {
-				id: `review-${key.replaceAll("/", "-")}-${run.head.slice(0, 12)}`, source: "review-requests", kind: "review_finished", urgency: "digest",
+			if (run.dryRun || newlyPosted) await emitAssistantEvent(ctx.storage, {
+				id: `review-${key.replaceAll("/", "-")}-${run.head.slice(0, 12)}`, source: "review-requests",
+				kind: newlyPosted ? "review_posted" : "review_finished", urgency: newlyPosted ? "urgent" : "digest",
 				title: `Reviewed ${label(run)}: ${rendered.event}${run.dryRun ? " (dry run)" : ""}`,
-				body: `${review.findings.length} finding${review.findings.length === 1 ? "" : "s"}. ${review.summary}`.slice(0, 600),
+				body: `${review.findings.length} finding${review.findings.length === 1 ? "" : "s"}. ${review.summary.slice(0, 450)}\nOpenCode thread: opencode://session/${sessionID}`,
 				repo: `${run.owner}/${run.repo}`, pr: run.url, paths: changed.map((file) => file.filename),
 			}).catch((error) => deps.report("could not tell the assistant about a review", error));
 			return { content: result };

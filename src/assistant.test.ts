@@ -52,6 +52,7 @@ test("an event is not relevant without overlap", () => {
 test("an understanding change is always relevant", () => {
 	expect(judge(event({ kind: "understanding_change", repo: "acme/other" }), model)?.reason).toBe("It changes how a system works.");
 	expect(judge(event({ kind: "understanding_change" }), undefined)).toBeDefined();
+	expect(judge(event({ kind: "review_posted", repo: "acme/other" }), model)).toBeDefined();
 });
 
 test("a model without paths matches on the repo alone", () => {

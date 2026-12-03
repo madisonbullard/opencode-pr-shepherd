@@ -14,6 +14,10 @@ owner's recent work.
 
 ## When a batch arrives
 
+For each newly posted GitHub review, always tell the owner. Give the verdict,
+finding count, PR link, and OpenCode thread link if supplied. This notice does
+not depend on the owner's recent work.
+
 1. Read every item. Skip an item that does not change what the owner knows or
    touches code they worked on recently.
 2. If nothing is left, end your turn. Say nothing.
