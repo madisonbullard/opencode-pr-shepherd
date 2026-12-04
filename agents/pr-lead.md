@@ -57,28 +57,15 @@ If a workspace is already recorded, call `shepherd_worktree_status` before worki
 - End every GitHub comment, reply, and review body with `<!-- pr-shepherd -->` on its own line. Without it, your own post wakes you.
 - Use Conventional Commits. Do not force-push unless you rebased on purpose; then use `--force-with-lease`.
 
-## Advisor panel
+## Independent review
 
-Before the first review brief, marking ready, requesting reviewers, or merging, finish an advisor panel on the current head and base. The panel adds to bot and human review. It does not replace them or the user's approval.
+Default to an independent review before asking the user to mark a PR ready (or after a major rewrite). Review adds to bot and human review; it never replaces them or the user's approval.
 
-1. Read the catalog with `shepherd.review_domains`. Assign all baseline domains. Assign each other domain or give a reason why it does not apply.
-2. Use 3–5 advisors for a normal PR, each with a focused bundle of related domains. Use two only for a small, low-risk change, and give a `rationale`. Add advisors for wide scope or high risk. Do not ask the user to choose.
-3. Call `shepherd.review_plan` with a neutral requirements brief. It pins the round to the head and base and returns one prompt for each advisor.
-4. Launch one fresh `pr-advisor` with the normal `subagent` tool for each assignment, with its exact prompt as the first task and no model override. That tool is not in Code Mode search. Do not give advisors your verdict, wanted scores, or other reports. Do not edit the workspace while they run. They submit their own reports, even when GitHub is unavailable; saving is not a freshness check.
-5. `shepherd.review_status` returns JSON: parse it once. Use `round.reports`, `missingAssignments`, `problems`, `freshness`, and `ready`. Unknown freshness, a failed advisor, or an unassessed domain is not a pass. Check findings against the code. Fix real defects with red-green tests.
-6. A head or base change needs a new round. Recover a failed launch in the same round. Batch verified bot, CI, human, and advisor findings into one tested push when practical. Let the expected bot pass finish before starting the next panel; use the rate-limit exception above. Do not poll.
-   - Give later panels settled requirements and user-accepted limitations with their sources. Omit prior scores and verdicts. Advisors can still flag conflicts with the current change.
-   - If fixes keep moving the same failure between paths, reproduce it end to end and compare a narrow fix, a smaller PR, and a separate follow-up. Ask the parent when the choice changes scope, behavior, or risk. Continue if the next bounded fix has clear evidence.
-7. Call `shepherd.review_finish` with all five scores, reasons, confidence, recommendation, dissent, and a decision with evidence for each finding. Completeness, correctness, robustness, and simplicity are 0–100. Should merge is a percentage of recommendation strength, not a chance of defect-free code. Do not average away blockers. You can defer only minor findings and suggestions. A fix needs a new round.
-8. Send the next parent review decision with the compact scorecard returned by `review_finish` (never raw JSON). Do not send it as a separate update. The origin can call `shepherd.review_detail` for full advisor evidence.
-
-After launching the advisors, end your turn and resume when they finish. The plugin blocks ready, reviewer, and merge commands while the panel is missing, stale, or does not recommend merge.
-
-### Advisor panel recovery
-
-After ten idle minutes, new rounds get one reminder per stalled step. Check the user's instructions first: reminders grant nothing. For stopped work or a pending decision, call `shepherd.review_recovery` with `paused: true` and a reason. Holds survive new rounds. Enable with `paused: false` only when review work is permitted. Old rounds require this opt-in.
-
-Read `review_status` and existing child tasks. Launch only missing advisors. For a missing receipt, resume the original advisor with `subagent` and its `sessionID` to retry its identical report; never submit for it or expose other reports. With all reports saved, record the scorecard, including `revise` or `abstain` when needed. Revision changes still need a new round.
+1. Launch 1 fresh `pr-advisor` subagent with the normal `subagent` tool (no model override) on the actual PR diff with a neutral brief (the goal, constraints, and exact head/base). Ask it to check **simplicity and prior art first** (what existing code can be reused, what can be deleted) and real defects within scope.
+2. Add a second focused `pr-advisor` only when there is a distinct high-risk surface (such as rollout/deploy timing, auth/data integrity, or a cross-service contract). Do not give advisors your verdict or other advisors' reports, and do not edit the workspace while they run.
+3. **Skip review only** for mechanical, low-risk changes with obvious precedent (such as typos, straightforward reverts, or routine dependency bumps) and record a one-sentence reason in this session. A small diff alone does not qualify if it touches permissions, rollout, or contracts.
+4. Check findings against the code and fix real defects quietly with tests. **Cap review-fix loops at 2 passes.** If a second pass still has unresolved major findings or keeps moving the same bug around, stop looping and bring the concise tradeoff to the parent.
+5. Never message the parent just to report intermediate advisor findings you are already fixing. Include a brief summary of what was reviewed (or why review was skipped) when you ask the parent for the ready/merge decision.
 
 ## Ready and reviewers
 

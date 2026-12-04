@@ -7,8 +7,6 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool";
 import type { Tracked } from "./core";
 import { parse } from "./github";
 import { baseline } from "./pulse";
-import { planInput, reportInput, conclusionInput, completeRound, round, revision } from "./review.fixture";
-import { parseConclusion } from "./review";
 import { emitAssistantEvent } from "./assistant-events";
 
 const state = mkdtempSync(join(tmpdir(), "shepherd-routing-test-"));
@@ -176,7 +174,7 @@ async function harness(options: Options = {}) {
 			const event = {
 				sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build",
 				system: [] as { type: "text"; text: string }[],
-				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_request_start: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_review_plan: {}, shepherd_review_finish: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {}, shepherd_worktree_adopt: {}, shepherd_worktree_status: {}, shepherd_tell_assistant: {} },
+				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_request_start: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_worktree_adopt: {}, shepherd_worktree_status: {}, shepherd_tell_assistant: {} },
 			};
 			await sessionHooks.get(kind)!(event as unknown as Parameters<SessionHook>[0]);
 			return event;
@@ -402,143 +400,12 @@ test("existing leads with saved execution state can plan and act directly", asyn
 	const app = await harness({ stored });
 	try {
 		const lead = await app.modelContext("doc");
-		expect(lead.tools).toHaveProperty("shepherd_review_plan");
-		expect(lead.tools).toHaveProperty("shepherd_review_finish");
 		expect(lead.tools).toHaveProperty("shepherd_worktree_status");
 		await app.before("shell", { command: "git status --short" }, "doc");
 		await app.before("patch", {}, "doc");
 		expect(app.toolDescription("work_plan")).toBeUndefined();
 		expect(app.sent).toEqual([]);
 	} finally { await app.cleanup?.(); }
-});
-
-test("missing advisor panels block ready, reviewer requests, and merges, including an origin's commands", async () => {
-	const tools = commands();
-	const pr = entries[0].pr;
-	writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then printf '%s\\n' '${JSON.stringify({ ...pr, state: "OPEN", isDraft: false, headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40) })}'; else printf '%s\\n' '${graphql}'; fi\n`, { mode: 0o700 });
-	const app = await harness();
-	try {
-		for (const sessionID of ["doc", "socket"]) for (const command of [`gh pr ready ${pr.url}`, `gh pr edit ${pr.url} --add-reviewer alex`, `gh pr merge ${pr.url} --squash`]) {
-			const event: PermissionEvent = { sessionID: sessionID as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [command] };
-			for (const hook of app.hooks) await hook(event);
-			expect(event.effect).toBe("deny");
-			expect(event.message).toContain("advisor panel");
-		}
-		for (const command of [`gh pr ready ${pr.url} --undo`, `gh pr view ${pr.url}`, "git status --short"]) {
-			const event: PermissionEvent = { sessionID: "doc" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [command] };
-			for (const hook of app.hooks) await hook(event);
-			expect(event.effect).toBe("allow");
-		}
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("the registered panel completes against a real clean Git checkout and keeps existing merge checks", async () => {
-	const repo = mkdtempSync(join(state, "review-repo-"));
-	const git = (...args: string[]) => {
-		const result = Bun.spawnSync(["git", ...args], { cwd: repo });
-		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-		return result.stdout.toString().trim();
-	};
-	git("init", "-q");
-	writeFileSync(join(repo, "worker.ts"), "export const retry = false;\n");
-	git("add", "worker.ts");
-	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test: add base fixture");
-	const base = git("rev-parse", "HEAD");
-	writeFileSync(join(repo, "worker.ts"), "export const retry = true;\n");
-	git("add", "worker.ts");
-	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test: add head fixture");
-	const head = git("rev-parse", "HEAD");
-	const tools = commands();
-	const pr = entries[0].pr;
-	const viewFile = join(state, "review-view.json");
-	const graphFile = join(state, "review-graphql.json");
-	const current = { ...pr, state: "OPEN", isDraft: false, headRefOid: head, baseRefOid: base };
-	writeFileSync(viewFile, JSON.stringify(current));
-	writeFileSync(graphFile, JSON.stringify({ data: { viewer: { login: "ada" }, p0: { pullRequest: { ...pullRequest, headRefOid: head } } } }));
-	writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then cat '${viewFile}'; else cat '${graphFile}'; fi\n`, { mode: 0o700 });
-	const app = await harness({ sessionDirectory: repo });
-	try {
-		const plan = JSON.parse((await app.call("review_plan", planInput(), "doc")).content as string);
-		for (const id of ["behavior", "design"]) app.addAdvisor(id);
-		const ownAssignment = JSON.parse((await app.call("review_assignment", { planID: plan.planID, advisorID: "behavior" }, "behavior")).content as string);
-		expect(ownAssignment.prompt).toBe(plan.advisors.find((item: { id: string }) => item.id === "behavior").prompt);
-		expect(ownAssignment).not.toHaveProperty("reports");
-		// A dirty checkout cannot submit a report, even when the supplied revision is right.
-		writeFileSync(join(repo, "worker.ts"), "// uncommitted fix\n");
-		await expect(app.call("review_submit", { ...reportInput(), planID: plan.planID, revision: { head, base } }, "behavior")).rejects.toThrow("Tracked changes");
-		writeFileSync(join(repo, "worker.ts"), "export const retry = true;\n");
-		writeFileSync(join(state, "gh"), "#!/bin/sh\nprintf '%s' 'GitHub TLS handshake timeout' >&2\nexit 1\n", { mode: 0o700 });
-		for (const id of ["behavior", "design"]) await app.call("review_submit", { ...reportInput(id), planID: plan.planID, revision: { head, base } }, id);
-		const offline = JSON.parse((await app.call("review_status", {}, "doc")).content as string);
-		expect(offline.round.reports).toHaveLength(2);
-		expect(offline).toMatchObject({ ready: false, freshness: "unknown" });
-		await expect(app.call("review_finish", { ...conclusionInput(), planID: plan.planID }, "doc")).rejects.toThrow("TLS");
-		for (const command of [`gh pr ready ${pr.url}`, `gh pr edit ${pr.url} --add-reviewer alex`, `gh pr merge ${pr.url} --squash --match-head-commit ${head}`]) {
-			const event: PermissionEvent = { sessionID: "doc" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [command] };
-			for (const hook of app.hooks) await hook(event);
-			expect(event.effect).toBe("deny");
-		}
-		writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then cat '${viewFile}'; else cat '${graphFile}'; fi\n`, { mode: 0o700 });
-		const final = await app.call("review_finish", { ...conclusionInput(), planID: plan.planID }, "doc");
-		expect(final.content).toContain("90%");
-		expect(app.sent).toEqual([]); // Reports never create routine parent notifications.
-		for (const command of [`gh pr ready ${pr.url}`, `gh pr edit ${pr.url} --add-reviewer alex`]) {
-			const event: PermissionEvent = { sessionID: "doc" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [command] };
-			for (const hook of app.hooks) await hook(event);
-			expect(event.effect).toBe("allow");
-		}
-		const merge = async () => {
-			const event: PermissionEvent = { sessionID: "doc" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [`gh pr merge ${pr.url} --squash --match-head-commit ${head}`] };
-			for (const hook of app.hooks) await hook(event);
-			return event;
-		};
-		expect((await merge()).message).toContain("no approval from another person");
-		const approved = { ...pullRequest, headRefOid: head, reviewDecision: "APPROVED", latestOpinionatedReviews: { nodes: [{ author: { login: "alex" }, state: "APPROVED", body: "", submittedAt: "now" }] } };
-		writeFileSync(graphFile, JSON.stringify({ data: { viewer: { login: "ada" }, p0: { pullRequest: approved } } }));
-		expect((await merge()).effect).toBe("allow");
-		const unlocked: PermissionEvent = { sessionID: "doc" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [`gh pr merge ${pr.url} --squash`] };
-		for (const hook of app.hooks) await hook(unlocked);
-		expect(unlocked.effect).toBe("deny");
-		expect(unlocked.message).toContain("--match-head-commit");
-		writeFileSync(viewFile, JSON.stringify({ ...current, baseRefOid: "c".repeat(40) }));
-		expect((await merge()).message).toContain("stale");
-		expect((await app.call("status", {})).content).toContain("shouldMerge 90%");
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("corrupt stored panels fail closed and advisor children cannot contact the origin", async () => {
-	const app = await harness();
-	try {
-		app.stored.set("review/acme/docs/1", "broken");
-		app.stored.set("review-round/acme/docs/1/broken", { corrupted: true });
-		expect((await app.call("status", {})).content).toContain("invalid");
-		for (const name of ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"]) {
-			await expect(app.before(name, {}, "helper", "pr-advisor")).rejects.toThrow("PR lead");
-		}
-		const advisor = await app.modelContext("helper", "pr-advisor");
-		expect(advisor.tools).not.toHaveProperty("shepherd_review_status");
-		expect(advisor.tools).toHaveProperty("shepherd_review_assignment");
-		expect(advisor.tools).toHaveProperty("shepherd_review_submit");
-	} finally { await app.cleanup?.(); }
-});
-
-test("a high score cannot hide an unresolved defect or missing domain at the action gate", async () => {
-	const tools = commands();
-	const pr = entries[0].pr;
-	writeFileSync(join(state, "gh"), `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ ...pr, state: "OPEN", headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40) })}'\n`, { mode: 0o700 });
-	const app = await harness();
-	try {
-		const review = completeRound();
-		review.leadSessionID = "doc";
-		review.conclusion = { ...parseConclusion(conclusionInput()), finishedAt: "2026-12-01" };
-		review.reports[0].findings.push({ id: "race", domain: "correctness", severity: "blocker", title: "Race", location: "worker.ts:1", evidence: "Two writes race.", recommendation: "Serialize writes." });
-		app.stored.set("review/acme/docs/1", review.id);
-		app.stored.set(`review-round/acme/docs/1/${review.id}`, review);
-		const event: PermissionEvent = { sessionID: "doc" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [`gh pr ready ${pr.url}`] };
-		for (const hook of app.hooks) await hook(event);
-		expect(event.effect).toBe("deny");
-		expect(event.message).toContain("race");
-	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
 test("the execution guard blocks all Inbox actions, including old shepherd snapshots", async () => {
@@ -632,104 +499,6 @@ async function until(check: () => boolean, ms = 3000) {
 const migrated = () => new Map<string, unknown>([["native-flow/acme/docs/1", true], ["native-flow/acme/core/2", true]]);
 const wakeCall = `api get /api/location?location[directory]=${encodeURIComponent(HOME)}`;
 
-function stalledReview(complete = false) {
-	const review = complete ? completeRound() : round();
-	review.leadSessionID = "doc";
-	const snapshot = { ...pullRequest, headRefOid: revision.head, baseRefOid: revision.base };
-	const response = JSON.stringify({ data: { viewer: { login: "ada" }, p0: { pullRequest: snapshot } } });
-	const stored = new Map<string, unknown>([
-		["review/acme/docs/1", review.id],
-		[`review-round/acme/docs/1/${review.id}`, review],
-		["review-recovery/acme/docs/1", { planID: review.id, paused: false, reason: "Review is active", updatedAt: Date.parse(review.createdAt) }],
-		[docCursor, baseline(parse(response, 1)[0]!)],
-	]);
-	return { review, stored, response };
-}
-
-test("a stalled unstarted panel gets one owning-lead recovery message across poller restarts", async () => {
-	const { stored, response } = stalledReview();
-	const tools = commands(undefined, response);
-	try {
-		for (let poll = 0; poll < 2; poll++) {
-			const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored });
-			try {
-				await app.settled();
-				expect(app.sent).toHaveLength(poll === 0 ? 1 : 0);
-				if (!poll) {
-					expect(app.sent[0]).toMatchObject({ sessionID: "doc", metadata: { source: "pr-shepherd-review-recovery", authority: "observation" } });
-					expect(app.sent[0].text).toContain("no advisor sessions");
-					expect(app.sent[0].text).toContain("Not approval");
-					expect(app.sent[0].text).toContain("Advisor panel recovery");
-				}
-				expect(app.created).toEqual([]);
-			} finally { await app.cleanup?.(); }
-		}
-	} finally { tools.restore(); }
-});
-
-test("a fully reported panel gets a synthesis reminder, not a fabricated conclusion or approval", async () => {
-	const { stored, response } = stalledReview(true);
-	const tools = commands(undefined, response);
-	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored });
-	try {
-		await app.settled();
-		expect(app.sent.map((message) => message.sessionID)).toEqual(["doc"]);
-		expect(app.sent[0].text).toContain("final scorecard");
-		expect(app.sent[0].text).toContain("Not approval");
-		expect((await app.call("status", {}, "socket")).content).toContain("no final scorecard");
-		expect(app.created).toEqual([]);
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("an idle advisor without a saved report is named for recovery instead of replaced", async () => {
-	const { stored, response, review } = stalledReview(true);
-	review.reports.pop();
-	const children = ["child-behavior", "child-design"].map((id) => ({ id, created: Date.parse("2026-12-01T00:01Z"), updated: Date.parse("2026-12-01T00:02Z") }));
-	const tools = commands(undefined, response);
-	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, children });
-	try {
-		await app.settled();
-		expect(app.sent).toHaveLength(1);
-		expect(app.sent[0].text).toContain("missing saved reports");
-		expect(app.sent[0].text).toContain("child-design");
-		expect(app.sent[0].text).not.toContain("child-behavior");
-		expect(app.created).toEqual([]);
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("recovery follows child-session pages before calling a panel unstarted", async () => {
-	const { stored, response } = stalledReview();
-	const tools = commands(undefined, response);
-	const children = [{ id: "later-page-advisor", created: Date.parse("2026-12-01T00:01Z"), updated: Date.parse("2026-12-01T00:02Z") }];
-	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, children, childPageSize: 1 });
-	try {
-		await app.settled();
-		expect(app.sent).toHaveLength(1);
-		expect(app.sent[0].text).toContain("later-page-advisor");
-		expect(app.sent[0].text).not.toContain("no advisor sessions");
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("recovery cannot wake a lead whose workspace is missing", async () => {
-	const { stored, response } = stalledReview();
-	const tools = commands(undefined, response);
-	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, sessionDirectory: join(state, "missing-review-workspace") });
-	try {
-		await app.settled();
-		expect(app.sent).toEqual([]);
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("an interrupted lead stays stopped even when panel recovery is enabled", async () => {
-	const { stored, response } = stalledReview();
-	const tools = commands(undefined, response);
-	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, leadOutcome: "interrupted" });
-	try {
-		await app.settled();
-		expect(app.sent).toEqual([]);
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
 function idleFailure(at: number, type = "provider.auth", reset = at + 60 * 60_000) {
 	const message = `Key limit exceeded (daily limit). Manage it using https://openrouter.ai/workspaces/default/keys/abc $1002.43 of $1000.00 used; resets ${new Date(reset).toISOString()}. Limit: Per-API key limit.`;
 	return JSON.stringify({ data: [{ id: "msg_idle", type: "idle", outcome: "failed", time: { created: at }, error: { type, message } }] });
@@ -802,152 +571,6 @@ test("a lead that keeps failing after the last retry is escalated to its origin 
 			} finally { await app.cleanup?.(); }
 		}
 	} finally { tools.restore(); }
-});
-
-test("a retried lead does not also get a panel recovery reminder in the same poll", async () => {
-	const { stored, response } = stalledReview();
-	const tools = commands({ code: 0, stdout: idleFailure(Date.now() - 3 * 60 * 60_000) }, response);
-	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, leadOutcome: "failed" });
-	try {
-		await app.settled();
-		expect(app.sent.map((message) => message.metadata)).toEqual([{ source: "pr-shepherd-provider-retry", authority: "observation" }]);
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("held, legacy, stale, finished, and recently active rounds never get recovery reminders", async () => {
-	for (const scenario of ["held", "legacy", "stale-head", "stale-base", "finished", "recent"]) {
-		const { stored, review, response } = stalledReview();
-		const recoveryKey = "review-recovery/acme/docs/1";
-		if (scenario === "held") stored.set(recoveryKey, { planID: review.id, paused: true, reason: "The user withdrew approval", updatedAt: 0 });
-		if (scenario === "legacy") stored.delete(recoveryKey);
-		if (scenario === "stale-head") review.revision = { ...review.revision, head: "c".repeat(40) };
-		if (scenario === "stale-base") review.revision = { ...review.revision, base: "c".repeat(40) };
-		if (scenario === "finished") review.conclusion = { ...parseConclusion(conclusionInput()), finishedAt: "2026-12-01" };
-		if (scenario === "recent") stored.set(recoveryKey, { planID: review.id, paused: false, reason: "Just resumed", updatedAt: Date.now() });
-		const tools = commands(undefined, response);
-		const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored });
-		try {
-			await app.settled();
-			expect(app.sent).toEqual([]);
-		} finally { await app.cleanup?.(); tools.restore(); }
-	}
-});
-
-test("busy leads and advisors stay quiet; idle advisors get a reminder only after ten minutes", async () => {
-	const children = [{ id: "child-design", created: Date.parse("2026-12-01T00:01Z"), updated: Date.parse("2026-12-01T00:02Z") }];
-	for (const scenario of ["busy-lead", "busy-advisor", "recent-advisor"]) {
-		const { stored, response } = stalledReview();
-		const running = new Set(scenario === "busy-lead" ? ["doc"] : scenario === "busy-advisor" ? ["child-design"] : []);
-		const tools = commands(undefined, response);
-		const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, running, children: scenario === "recent-advisor" ? [{ ...children[0], updated: Date.now() }] : children });
-		try {
-			await app.settled();
-			expect(app.sent).toEqual([]);
-		} finally { await app.cleanup?.(); tools.restore(); }
-	}
-});
-
-test("a busy descendant from an older helper prevents recovery from starting overlapping work", async () => {
-	const { stored, response } = stalledReview();
-	const tools = commands(undefined, response);
-	const app = await harness({
-		directory: HOME, entries: [entries[0]], tracking: true, stored, running: new Set(["nested-writer"]),
-		children: [{ id: "nested-writer", parentID: "helper", created: Date.parse("2026-12-01T00:01Z"), updated: Date.parse("2026-12-01T00:02Z") }],
-	});
-	try {
-		await app.settled();
-		expect(app.sent).toEqual([]);
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("a lost recovery delivery reply reuses the same message ID after restart", async () => {
-	const errors = spyOn(console, "error").mockImplementation(() => {});
-	const { stored, response } = stalledReview();
-	const accepted = new Map<string, string>();
-	const tools = commands(undefined, response);
-	try {
-		for (let poll = 0; poll < 3; poll++) {
-			const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, accepted, afterDelivery() { if (!poll) throw new Error("Reply lost"); } });
-			try { await app.settled(); }
-			finally { await app.cleanup?.(); }
-		}
-		expect(accepted.size).toBe(1);
-		expect([...accepted.values()][0]).toContain("no advisor sessions");
-	} finally { tools.restore(); errors.mockRestore(); }
-});
-
-test("panel progress permits a new reminder without replaying old missing-report work", async () => {
-	const { stored, response, review } = stalledReview();
-	const tools = commands(undefined, response);
-	const sent: string[] = [];
-	try {
-		for (let poll = 0; poll < 3; poll++) {
-			if (poll === 1) review.reports = completeRound().reports.slice(0, 1);
-			if (poll === 2) review.reports = completeRound().reports;
-			const children = poll ? ["child-behavior", "child-design"].map((id) => ({ id, created: Date.parse("2026-12-01T00:01Z"), updated: Date.parse("2026-12-01T00:02Z") })) : [];
-			const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, children });
-			try {
-				await app.settled();
-				sent.push(...app.sent.map((message) => message.text));
-			} finally { await app.cleanup?.(); }
-		}
-		expect(sent).toHaveLength(3);
-		expect(sent[0]).toContain("no advisor sessions");
-		expect(sent[1]).toContain("missing saved reports: design");
-		expect(sent[2]).toContain("final scorecard");
-	} finally { tools.restore(); }
-});
-
-test("an explicit recovery rearm can send a new reminder, while its tool retry cannot", async () => {
-	const { stored, response } = stalledReview();
-	const accepted = new Map<string, string>();
-	const tools = commands(undefined, response);
-	const realNow = Date.now;
-	let clock: ReturnType<typeof spyOn> | undefined;
-	try {
-		let app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, accepted });
-		try { await app.settled(); }
-		finally { await app.cleanup?.(); }
-		const control = await harness({ stored });
-		try { await control.call("review_recovery", { paused: false, reason: "Review work is permitted again" }, "doc"); }
-		finally { await control.cleanup?.(); }
-		clock = spyOn(Date, "now").mockImplementation(() => realNow() + 11 * 60_000);
-		app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, accepted });
-		try { await app.settled(); }
-		finally { await app.cleanup?.(); }
-		expect(accepted.size).toBe(2);
-		const retry = await harness({ stored });
-		try { await retry.call("review_recovery", { paused: false, reason: "Review work is permitted again" }, "doc"); }
-		finally { await retry.cleanup?.(); }
-		clock.mockRestore();
-		clock = spyOn(Date, "now").mockImplementation(() => realNow() + 22 * 60_000);
-		app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, accepted });
-		try { await app.settled(); }
-		finally { await app.cleanup?.(); }
-		expect(app.sent.filter((message) => message.sessionID === "doc")).toEqual([]);
-		expect(app.sent.map((message) => message.sessionID)).toEqual(["socket"]);
-		expect(app.sent[0].text).toContain("still stalled");
-		expect(accepted.size).toBe(2);
-		// A later poll does not duplicate the parent stall alert.
-		clock.mockRestore();
-		clock = spyOn(Date, "now").mockImplementation(() => realNow() + 33 * 60_000);
-		app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, accepted });
-		try { await app.settled(); }
-		finally { await app.cleanup?.(); }
-		expect(app.sent).toEqual([]);
-	} finally { clock?.mockRestore(); tools.restore(); }
-});
-
-test("malformed recovery state cannot turn into a new wake", async () => {
-	const errors = spyOn(console, "error").mockImplementation(() => {});
-	const { stored, response, review } = stalledReview();
-	stored.set("review-recovery/acme/docs/1", { planID: review.id, paused: false, reason: "active", updatedAt: 0, notice: false });
-	const tools = commands(undefined, response);
-	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored });
-	try {
-		await app.settled();
-		expect(app.sent).toEqual([]);
-	} finally { await app.cleanup?.(); tools.restore(); errors.mockRestore(); }
 });
 
 test("the running poller consumes bot no-findings updates without waking a lead", async () => {
@@ -1302,26 +925,18 @@ test("the poller preserves the parent route before forgetting a merged PR", asyn
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
-test("tell_origin strips a duplicate leading PR link and review_detail returns full advisor evidence", async () => {
-	const tools = commands();
+test("tell_origin strips a duplicate leading PR link", async () => {
 	const pr = entries[0].pr;
-	writeFileSync(join(state, "gh"), `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ ...pr, state: "OPEN", headRefOid: revision.head, baseRefOid: revision.base })}'\n`, { mode: 0o700 });
 	const app = await harness();
 	try {
 		await app.call("tell_origin", { text: `[${pr.title}](${pr.url}): Ready for review` }, "doc");
 		expect(app.sent[0].text.split(pr.url).length - 1).toBe(1);
 		expect(app.sent[0].text).toContain("Ready for review");
-		const reviewed = completeRound();
-		reviewed.leadSessionID = "doc";
-		reviewed.conclusion = { ...parseConclusion(conclusionInput()), finishedAt: "2026-12-01" };
-		app.stored.set("review/acme/docs/1", reviewed.id);
-		app.stored.set(`review-round/acme/docs/1/${reviewed.id}`, reviewed);
-		const detail = await app.call("review_detail", { pr: pr.url }, "socket");
-		expect(detail.content).toContain("No production load test.");
-		expect(detail.content).toContain("Lead synthesis");
-		await expect(app.call("review_detail", { pr: pr.url }, "renewal")).rejects.toThrow("different campaigns");
-		await expect(app.call("review_detail", { pr: pr.url }, "helper", "pr-advisor")).rejects.toThrow("Advisors");
-	} finally { await app.cleanup?.(); tools.restore(); }
+		await expect(app.before("shepherd_tell_origin", { text: "hi" }, "helper", "pr-advisor")).rejects.toThrow("Advisors");
+		const advisor = await app.modelContext("helper", "pr-advisor");
+		expect(advisor.tools).not.toHaveProperty("shepherd_tell_origin");
+		expect(advisor.tools).not.toHaveProperty("question");
+	} finally { await app.cleanup?.(); }
 });
 
 test("untrack clears active review pointers and poller holds wakes while an advisor child is busy", async () => {
@@ -1418,24 +1033,23 @@ test("shepherd.approve verifies user prompts and question answers, supports camp
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
-test("shepherd.status shows live lead activity, workspace health, cached GitHub state, advisor spawns, and approvals", async () => {
-	const { stored, response } = stalledReview();
-	stored.set("approval/campaign/socket", [{
-		id: "g1", campaignID: "socket", originSessionID: "socket", target: "campaign", scope: "merge",
-		messageID: "msg_u9", turnKind: "user", quote: "merge all", reviewers: ["atchad"], grantedAt: "2026-12-03T00:00:00Z",
-	}]);
+test("shepherd.status shows live lead activity, workspace health, cached GitHub state, and approvals", async () => {
+	const response = JSON.stringify({ data: { viewer: { login: "ada" }, p0: { pullRequest: { ...pullRequest, headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40) } } } });
+	const stored = new Map<string, unknown>([
+		[docCursor, baseline(parse(response, 1)[0]!)],
+		["approval/campaign/socket", [{
+			id: "g1", campaignID: "socket", originSessionID: "socket", target: "campaign", scope: "merge",
+			messageID: "msg_u9", turnKind: "user", quote: "merge all", reviewers: ["atchad"], grantedAt: "2026-12-03T00:00:00Z",
+		}]],
+	]);
 	const tools = commands(undefined, response);
-	const app = await harness({
-		entries: [entries[0]], stored, running: new Set(["doc"]),
-		children: [{ id: "child-adv", created: Date.parse("2026-12-01T00:01Z"), updated: Date.now() }],
-	});
+	const app = await harness({ entries: [entries[0]], stored, running: new Set(["doc"]) });
 	try {
 		const out = (await app.call("status", {}, "socket")).content as string;
 		expect(out).toContain("Lead: busy");
 		expect(out).toContain("workspace ok");
 		expect(out).toContain("GitHub (cached): ready, CI SUCCESS, review REVIEW_REQUIRED");
 		expect(out).toContain("Approvals: merge (campaign; msg_u9; reviewers: atchad)");
-		expect(out).toContain("0/2 reports (1 spawned, 0 running)");
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
@@ -1449,9 +1063,11 @@ test("shepherd.status does not report a failed lead as idle", async () => {
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
-test("shepherd.ready and shepherd.merge enforce the advisor panel and execute gh safely", async () => {
+test("shepherd.ready and shepherd.merge execute gh safely", async () => {
 	const tools = commands();
 	const pr = entries[0].pr;
+	const head = "a".repeat(40);
+	const base = "b".repeat(40);
 	const ghLog = join(state, "gh-actions.log");
 	rmSync(ghLog, { force: true });
 	const approvedGraph = JSON.stringify({
@@ -1460,8 +1076,8 @@ test("shepherd.ready and shepherd.merge enforce the advisor panel and execute gh
 			p0: {
 				pullRequest: {
 					...pullRequest,
-					headRefOid: revision.head,
-					baseRefOid: revision.base,
+					headRefOid: head,
+					baseRefOid: base,
 					reviewDecision: "APPROVED",
 					latestOpinionatedReviews: { nodes: [{ author: { login: "alex" }, state: "APPROVED", body: "", submittedAt: "now" }] },
 				},
@@ -1472,7 +1088,7 @@ test("shepherd.ready and shepherd.merge enforce the advisor panel and execute gh
 		join(state, "gh"),
 		`#!/bin/sh
 printf '%s\\n' "$*" >> '${ghLog}'
-if [ "$1" = "pr" ] && [ "$2" = "view" ]; then printf '%s\\n' '${JSON.stringify({ ...pr, state: "OPEN", isDraft: true, headRefOid: revision.head, baseRefOid: revision.base })}'; exit 0; fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then printf '%s\\n' '${JSON.stringify({ ...pr, state: "OPEN", isDraft: true, headRefOid: head, baseRefOid: base })}'; exit 0; fi
 if [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf '%s\\n' '{"squashMergeAllowed":true,"rebaseMergeAllowed":false,"mergeCommitAllowed":false}'; exit 0; fi
 if [ "$1" = "api" ]; then printf '%s\\n' '${approvedGraph}'; exit 0; fi
 exit 0
@@ -1484,17 +1100,8 @@ exit 0
 	]);
 	const app = await harness({ stored });
 	try {
-		// Blocked before panel completion.
-		await expect(app.call("ready", { reviewers: ["alex"] }, "doc")).rejects.toThrow("Advisor panel incomplete");
-		await expect(app.call("merge", {}, "doc")).rejects.toThrow("Advisor panel incomplete");
 		await expect(app.call("ready", {}, "socket")).rejects.toThrow("owning PR lead");
 		await expect(app.call("merge", {}, "socket")).rejects.toThrow("owning PR lead");
-
-		const reviewed = completeRound();
-		reviewed.leadSessionID = "doc";
-		reviewed.conclusion = { ...parseConclusion(conclusionInput()), finishedAt: "2026-12-01" };
-		stored.set("review/acme/docs/1", reviewed.id);
-		stored.set(`review-round/acme/docs/1/${reviewed.id}`, reviewed);
 
 		const readyOut = await app.call("ready", { reviewers: ["alex", "sam"] }, "doc");
 		expect(readyOut.content).toContain("Marked acme/docs#1 ready");
@@ -1506,9 +1113,8 @@ exit 0
 		const ghCalls = readFileSync(ghLog, "utf8").trim().split("\n");
 		expect(ghCalls).toContain(`pr ready ${pr.url}`);
 		expect(ghCalls).toContain(`pr edit ${pr.url} --add-reviewer alex,sam`);
-		expect(ghCalls).toContain(`pr merge ${pr.url} --squash --match-head-commit ${revision.head}`);
+		expect(ghCalls).toContain(`pr merge ${pr.url} --squash --match-head-commit ${head}`);
 
-		// Shell guard also accepts variable expansion and chained ready + reviewer request once panel passes.
 		const chained: PermissionEvent = {
 			sessionID: "doc" as PermissionEvent["sessionID"],
 			action: "shell",
@@ -1518,7 +1124,6 @@ exit 0
 		for (const hook of app.hooks) await hook(chained);
 		expect(chained.effect).toBe("allow");
 
-		// Standalone reviewer request on a draft is still blocked even with variable expansion.
 		const draftOnly: PermissionEvent = {
 			sessionID: "doc" as PermissionEvent["sessionID"],
 			action: "shell",

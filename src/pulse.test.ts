@@ -246,9 +246,10 @@ group("pr-lead.md", () => {
 			"shepherd.tell_origin", "Never ask the user for input", "not the user's approval",
 			"Do not send progress", "end your turn without a message", "Never wait or poll",
 			MARKER, "rate limiting", "Its existing findings, required checks, and human approvals still apply",
-			"shepherd.review_plan", "3–5", "new round", "The user must explicitly approve", "A draft never gets reviewers",
+			"pr-advisor", "simplicity and prior art", "Skip review only", "Cap review-fix loops at 2 passes",
+			"The user must explicitly approve", "A draft never gets reviewers",
 			"--match-head-commit", "reports MERGED", "force: false", "Leave this session archived", "Never delete a session or archive another one",
-			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", "shepherd.review_detail", "shepherd.approve", "shepherd.ready", "shepherd.merge", 'kind: "outcome"', "parent linked worktree",
+			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", "shepherd.approve", "shepherd.ready", "shepherd.merge", 'kind: "outcome"', "parent linked worktree",
 		]) expect(text).toContain(rule);
 	});
 	test("requires follow-up review after addressing human feedback", async () => {
