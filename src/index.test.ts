@@ -50,8 +50,6 @@ type Options = {
 	afterDelivery?: () => void;
 	children?: { id: string; created: number; updated: number; parentID?: string; agent?: string }[];
 	leadOutcome?: "succeeded" | "failed" | "interrupted";
-	// Outcomes of other sessions, such as a failed planner.
-	outcomes?: { [sessionID: string]: "succeeded" | "failed" | "interrupted" };
 	childPageSize?: number;
 	owner?: string;
 	outcomeCoalesceMs?: number;
@@ -107,7 +105,7 @@ async function harness(options: Options = {}) {
 				if (failure) throw failure;
 				const session = sessions.find((session) => session.id === sessionID);
 				if (!session) throw notFound();
-				const outcome = sessionID === "doc" ? options.leadOutcome : options.outcomes?.[sessionID];
+				const outcome = sessionID === "doc" ? options.leadOutcome : undefined;
 				return { ...session, ...(outcome ? { outcome } : {}) };
 			},
 			async generate() { return { text: "Parent summary" }; },
@@ -157,7 +155,6 @@ async function harness(options: Options = {}) {
 		leadActivity,
 		toolDescription(name: string) { return tools.get(name)?.description; },
 		addAdvisor(id: string) { sessions.push({ id, title: id, agent: "pr-advisor", parentID: "doc", time: { created: Date.now() }, location: { directory: options.sessionDirectory ?? state } }); },
-		addPlanner() { sessions.push({ id: "planner", title: "planner", agent: "pr-planner", parentID: "doc", time: { created: Date.now() }, location: { directory: state } }); },
 		sent, created, deletedSessions, hooks, removed, renamed, sessionHooks, stored, assertions, denyPermission(action: string) { deniedAction = action; },
 		async before(tool: string, input: unknown, sessionID: string, agent?: string) {
 			const event = { tool, input, sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build", messageID: "msg_test", id: "call_test" };
@@ -179,7 +176,7 @@ async function harness(options: Options = {}) {
 			const event = {
 				sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build",
 				system: [] as { type: "text"; text: string }[],
-				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_request_start: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_review_plan: {}, shepherd_review_finish: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {}, shepherd_work_plan: {}, shepherd_work_status: {}, shepherd_work_stop: {}, shepherd_tell_assistant: {} },
+				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_request_start: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_review_plan: {}, shepherd_review_finish: {}, shepherd_review_status: {}, shepherd_review_assignment: {}, shepherd_review_submit: {}, shepherd_review_detail: {}, shepherd_worktree_adopt: {}, shepherd_worktree_status: {}, shepherd_tell_assistant: {} },
 			};
 			await sessionHooks.get(kind)!(event as unknown as Parameters<SessionHook>[0]);
 			return event;
@@ -400,18 +397,18 @@ test("tool descriptions stay short and tell_origin adds the PR-title link", asyn
 	} finally { await app.cleanup?.(); }
 });
 
-test("existing leads enter planned mode on their next model context without a wake or new panel", async () => {
-	const app = await harness();
+test("existing leads with saved execution state can plan and act directly", async () => {
+	const stored = new Map<string, unknown>([["execution/doc/enabled", true], ["execution/doc/plan", { inFlight: { id: "old" } }]]);
+	const app = await harness({ stored });
 	try {
 		const lead = await app.modelContext("doc");
-		expect(app.stored.get("execution/doc/enabled")).toBe(true);
-		expect(lead.tools).not.toHaveProperty("shepherd_review_plan");
-		expect(lead.tools).not.toHaveProperty("shepherd_review_finish");
-		expect(lead.tools).toHaveProperty("shepherd_work_status");
-		await expect(app.before("shell", { command: "git push" }, "doc")).rejects.toThrow("planner");
-		await expect(app.call("review_plan", planInput(), "doc")).rejects.toThrow("planner");
+		expect(lead.tools).toHaveProperty("shepherd_review_plan");
+		expect(lead.tools).toHaveProperty("shepherd_review_finish");
+		expect(lead.tools).toHaveProperty("shepherd_worktree_status");
+		await app.before("shell", { command: "git status --short" }, "doc");
+		await app.before("patch", {}, "doc");
+		expect(app.toolDescription("work_plan")).toBeUndefined();
 		expect(app.sent).toEqual([]);
-		expect(app.stored.has("review/acme/docs/1")).toBe(false);
 	} finally { await app.cleanup?.(); }
 });
 
@@ -461,10 +458,7 @@ test("the registered panel completes against a real clean Git checkout and keeps
 	writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then cat '${viewFile}'; else cat '${graphFile}'; fi\n`, { mode: 0o700 });
 	const app = await harness({ sessionDirectory: repo });
 	try {
-		await app.call("work_status", {}, "doc");
-		app.addPlanner();
-		await expect(app.call("review_plan", planInput(), "doc")).rejects.toThrow("planner");
-		const plan = JSON.parse((await app.call("review_plan", planInput(), "planner")).content as string);
+		const plan = JSON.parse((await app.call("review_plan", planInput(), "doc")).content as string);
 		for (const id of ["behavior", "design"]) app.addAdvisor(id);
 		const ownAssignment = JSON.parse((await app.call("review_assignment", { planID: plan.planID, advisorID: "behavior" }, "behavior")).content as string);
 		expect(ownAssignment.prompt).toBe(plan.advisors.find((item: { id: string }) => item.id === "behavior").prompt);
@@ -478,15 +472,14 @@ test("the registered panel completes against a real clean Git checkout and keeps
 		const offline = JSON.parse((await app.call("review_status", {}, "doc")).content as string);
 		expect(offline.round.reports).toHaveLength(2);
 		expect(offline).toMatchObject({ ready: false, freshness: "unknown" });
-		await expect(app.call("review_finish", { ...conclusionInput(), planID: plan.planID }, "doc")).rejects.toThrow("planner");
-		await expect(app.call("review_finish", { ...conclusionInput(), planID: plan.planID }, "planner")).rejects.toThrow("TLS");
+		await expect(app.call("review_finish", { ...conclusionInput(), planID: plan.planID }, "doc")).rejects.toThrow("TLS");
 		for (const command of [`gh pr ready ${pr.url}`, `gh pr edit ${pr.url} --add-reviewer alex`, `gh pr merge ${pr.url} --squash --match-head-commit ${head}`]) {
 			const event: PermissionEvent = { sessionID: "doc" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [command] };
 			for (const hook of app.hooks) await hook(event);
 			expect(event.effect).toBe("deny");
 		}
 		writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then cat '${viewFile}'; else cat '${graphFile}'; fi\n`, { mode: 0o700 });
-		const final = await app.call("review_finish", { ...conclusionInput(), planID: plan.planID }, "planner");
+		const final = await app.call("review_finish", { ...conclusionInput(), planID: plan.planID }, "doc");
 		expect(final.content).toContain("90%");
 		expect(app.sent).toEqual([]); // Reports never create routine parent notifications.
 		for (const command of [`gh pr ready ${pr.url}`, `gh pr edit ${pr.url} --add-reviewer alex`]) {
@@ -775,21 +768,6 @@ test("a lead stays quiet until the named spend-limit reset passes", async () => 
 		await app.settled();
 		expect(app.sent).toEqual([]);
 		expect(app.stored.get("retry/acme/docs/1")).toEqual({ since: failedAt, failedAt, attempts: 0 });
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("a lead whose persistent planner failed on a provider error is told to resume that planner", async () => {
-	const tools = commands({ code: 0, stdout: idleFailure(Date.now() - 2 * 60 * 60_000) });
-	const stored = new Map<string, unknown>([["execution/doc/planner", "planner"]]);
-	const children = [{ id: "planner", agent: "pr-planner", created: 0, updated: 0 }];
-	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, children, leadOutcome: "succeeded", outcomes: { planner: "failed" } });
-	try {
-		await app.settled();
-		expect(app.sent).toHaveLength(1);
-		expect(app.sent[0].sessionID).toBe("doc");
-		expect(app.sent[0].text).toContain("your persistent planner (planner) failed");
-		expect(app.sent[0].text).toContain("same sessionID");
-		expect(tools.calls()).toContain("api get /api/session/planner/message?type=idle&limit=1&order=desc");
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
@@ -1264,7 +1242,7 @@ test("new leads are archived before their first task and keep the parent route",
 		expect(app.created).toHaveLength(1);
 		expect(app.created[0].agent).toBe("pr-lead");
 		expect(app.created[0].model).toEqual({ providerID: "openrouter", id: "openai/gpt-6-luna", variant: "high" });
-		expect(app.stored.get(`execution/${app.created[0].id}/enabled`)).toBe(true);
+		expect(app.stored.has(`execution/${app.created[0].id}/enabled`)).toBe(false);
 		expect(app.stored.get("pr/acme/new/3")).toMatchObject({ sessionID: app.created[0].id, origin: "socket" });
 		expect(app.sent[0].text).toContain('Follow "Taking over a PR"');
 		expect(app.sent[0].text).toContain("Not from the user; not approval.");
@@ -1667,7 +1645,7 @@ test("turning off PR leads removes tracking, takeover, origin rules, and lead po
 	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, settings: { features: { prLeads: false, reviewRequests: false } } });
 	try {
 		await Bun.sleep(300);
-		for (const name of ["track", "untrack", "send", "approve", "status", "ready", "merge", "work_status", "review_plan"]) expect(app.toolDescription(name)).toBeUndefined();
+		for (const name of ["track", "untrack", "send", "approve", "status", "ready", "merge", "worktree_status", "review_plan"]) expect(app.toolDescription(name)).toBeUndefined();
 		expect(tools.gh()).toBe("");
 		expect((await app.modelContext("socket")).system).toEqual([]);
 		await app.after("gh pr create --draft", "socket");
@@ -1724,7 +1702,7 @@ test("the start tool is hidden from shepherd agents and rejected by the tool hoo
 	const app = await harness({ reviews: true });
 	try {
 		expect(app.toolDescription("review_request_start")).toContain("Start a PR review now");
-		for (const agent of ["pr-lead", "pr-planner", "pr-advisor", "assistant", "pr-reviewer"]) {
+		for (const agent of ["pr-lead", "pr-advisor", "assistant", "pr-reviewer"]) {
 			expect(Object.keys((await app.modelContext("socket", agent)).tools)).not.toContain("shepherd_review_request_start");
 			await expect(app.before("shepherd_review_request_start", {}, "socket", agent)).rejects.toThrow();
 		}

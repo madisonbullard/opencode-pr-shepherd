@@ -138,11 +138,7 @@ function parseRecovery(value: unknown): Recovery | undefined {
 	return { planID: raw.planID, paused: raw.paused, reason: raw.reason, updatedAt: raw.updatedAt, ...(raw.requestID ? { requestID: raw.requestID } : {}), ...(raw.notice ? { notice: raw.notice } : {}) };
 }
 
-type Planning = {
-	enabled(entry: Tracked): Promise<boolean>;
-	assertPlanner(sessionID: string): Promise<Tracked>;
-};
-export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string) => Promise<Tracked | undefined>, io: IO = { revision: currentRevision, checkout: cleanCheckout }, planning?: Planning) {
+export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string) => Promise<Tracked | undefined>, io: IO = { revision: currentRevision, checkout: cleanCheckout }) {
 	async function load(entry: Tracked): Promise<Round | undefined> {
 		const id = await ctx.storage.get(activeKey(entry));
 		if (id === undefined) return undefined;
@@ -152,17 +148,13 @@ export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string)
 		if (round.leadSessionID !== entry.sessionID) throw new Error("The saved review belongs to another lead; start a new round");
 		return round;
 	}
-	async function actor(sessionID: string, advisor = false, decision = false) {
+	async function actor(sessionID: string, advisor = false) {
 		const [entry, session] = await Promise.all([ownedFor(sessionID), ctx.session.get({ sessionID })]);
 		if (!entry) throw new Error("This session owns no PR");
-		const planned = planning && await planning.enabled(entry);
-		if (!advisor && planning && planned && (decision || session.agent === "pr-planner")) {
-			await planning.assertPlanner(sessionID);
-		} else if (advisor ? session.parentID !== entry.sessionID || session.agent !== "pr-advisor" : session.id !== entry.sessionID || session.agent !== "pr-lead") {
+		if (advisor ? session.parentID !== entry.sessionID || session.agent !== "pr-advisor" : session.id !== entry.sessionID || session.agent !== "pr-lead") {
 			throw new Error(advisor ? "Only a direct pr-advisor child of this PR lead can read its assignment or submit a report" : "Only this PR's lead can plan, read, or finish its panel review. Advisors recover their own prompt with shepherd.review_assignment, not review_status.");
 		}
-		const workspace = session.agent === "pr-planner" ? await ctx.session.get({ sessionID: entry.sessionID }) : session;
-		return { entry, session, cwd: workspace.location.directory };
+		return { entry, session, cwd: session.location.directory };
 	}
 	async function fresh(entry: Tracked, cwd: string, signal: AbortSignal, planID?: string) {
 		const round = await load(entry);
@@ -213,10 +205,10 @@ export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string)
 			},
 		});
 		editor.add({
-			name: "review_plan", description: "Planner only in planned mode: save a head/base-pinned panel. Returns exact advisor prompts as JSON. A new call starts a round; retrying the same call returns the same round.",
+			name: "review_plan", description: "Lead only: save a head/base-pinned panel. Returns exact advisor prompts as JSON. A new call starts a round; retrying the same call returns the same round.",
 			input: planSchema, options: { namespace: "shepherd", codemode: true },
 			async execute(input, context) {
-				const { entry, cwd } = await actor(context.sessionID, false, true);
+				const { entry, cwd } = await actor(context.sessionID);
 				const plan = parsePlan(input);
 				return serial(lockKey(entry), async () => {
 					const requestID = `${context.messageID}/${context.id}`;
@@ -319,7 +311,7 @@ export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string)
 			},
 		});
 		editor.add({
-			name: "review_status", description: "Lead/planner: JSON with round, revision, currentRevision, freshness, ready, problems, missingAssignments (exact prompts), and brief (Markdown). Unknown freshness is not a pass.",
+			name: "review_status", description: "Lead: JSON with round, revision, currentRevision, freshness, ready, problems, missingAssignments (exact prompts), and brief (Markdown). Unknown freshness is not a pass.",
 			input: empty, options: { namespace: "shepherd", codemode: true },
 			async execute(_input, context) {
 				const { entry, cwd } = await actor(context.sessionID);
@@ -353,10 +345,10 @@ export async function reviews(ctx: Plugin.Context, ownedFor: (sessionID: string)
 			},
 		});
 		editor.add({
-			name: "review_finish", description: "Planner only in planned mode: record five final scores, reasons, confidence, recommendation, dissent, and finding decisions. Returns the compact parent scorecard.",
+			name: "review_finish", description: "Lead only: record five final scores, reasons, confidence, recommendation, dissent, and finding decisions. Returns the compact parent scorecard.",
 			input: conclusionSchema, options: { namespace: "shepherd", codemode: true },
 			async execute(input, context) {
-				const { entry, cwd } = await actor(context.sessionID, false, true);
+				const { entry, cwd } = await actor(context.sessionID);
 				const conclusion = parseConclusion(input);
 				return serial(lockKey(entry), async () => {
 					const round = await fresh(entry, cwd, context.signal, conclusion.planID);

@@ -19,14 +19,13 @@ export const TELL_ASSISTANT_INPUT = {
 
 const SOURCES: { [agent: string]: AssistantEvent["source"] } = {
 	"pr-lead": "pr-lead",
-	"pr-planner": "pr-planner",
 	"pr-advisor": "pr-advisor",
 	"pr-reviewer": "pr-reviewer",
 };
 
 export function tellSource(agent: string | undefined): AssistantEvent["source"] {
 	const source = agent ? SOURCES[agent] : undefined;
-	if (!source) throw new Error("Only PR leads, planners, advisors and PR reviewers can tell the assistant.");
+	if (!source) throw new Error("Only PR leads, advisors and PR reviewers can tell the assistant.");
 	return source;
 }
 

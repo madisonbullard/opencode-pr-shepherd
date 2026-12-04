@@ -7,6 +7,7 @@ import { parse } from "jsonc-parser";
 import { applyChanges, type Change } from "./setup-config";
 
 const script = fileURLToPath(new URL("./setup.ts", import.meta.url));
+const packageRoot = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
 let dir: string;
 let config: string;
 beforeEach(() => {
@@ -30,12 +31,12 @@ test("previews and installs the full setup; reruns have no changes", () => {
 		"--owner", "Ada", "--pr-leads", "on", "--outcome-coalesce-ms", "0",
 		"--review-requests", "live", "--review-orgs", "Acme,Other,ACME", "--policy-dir", policy, "--review-poll-ms", "60000",
 		"--assistant", "on", "--digest-hour", "0", "--work-window-days", "28",
-		"--model", "pr-planner=openrouter/google/gemini-4-neon", "--model", "pr-reviewer=openrouter/anthropic/claude-opus-5.5",
-		"--project", project, "--project-model", "pr-planner=openai/gpt-6.2-sol#high",
+		"--model", "pr-advisor=openrouter/google/gemini-4-neon", "--model", "pr-reviewer=openrouter/anthropic/claude-opus-5.5",
+		"--project", project, "--project-model", "pr-advisor=openai/gpt-6.2-sol#high",
 	];
 	const preview = run("--dry-run", ...args);
 	expect(preview.exitCode).toBe(0);
-	expect(JSON.parse(preview.stdout.toString())).toMatchObject({ applied: false, files: { length: 10 } });
+	expect(JSON.parse(preview.stdout.toString())).toMatchObject({ applied: false, files: { length: 9 } });
 	expect(existsSync(config)).toBe(false);
 	expect(existsSync(join(dir, "agents"))).toBe(false);
 
@@ -53,11 +54,11 @@ test("previews and installs the full setup; reruns have no changes", () => {
 	expect(JSON.parse(readFileSync(config, "utf8"))).toMatchObject({
 		plugins: [{ package: status.package, options: status.options }],
 		agents: {
-			"pr-planner": { model: "openrouter/google/gemini-4-neon" },
+			"pr-advisor": { model: "openrouter/google/gemini-4-neon" },
 			"pr-reviewer": { model: "openrouter/anthropic/claude-opus-5.5" },
 		},
 	});
-	expect(JSON.parse(readFileSync(join(project, "opencode.jsonc"), "utf8")).agents["pr-planner"].model).toBe("openai/gpt-6.2-sol#high");
+	expect(JSON.parse(readFileSync(join(project, "opencode.jsonc"), "utf8")).agents["pr-advisor"].model).toBe("openai/gpt-6.2-sol#high");
 	for (const change of status.files.filter((file: { kind: string }) => file.kind === "link")) {
 		expect(existsSync(readlinkSync(change.path))).toBe(true);
 	}
@@ -110,7 +111,7 @@ test("updates a legacy plugin tuple while preserving its options and other tuple
 	const result = run("--review-requests", "off");
 	expect(result.exitCode).toBe(0);
 	expect(JSON.parse(readFileSync(config, "utf8"))).toMatchObject({
-		plugin: [["other-plugin", { custom: 2 }], [expect.stringContaining("shepherd"), {
+		plugin: [["other-plugin", { custom: 2 }], [packageRoot, {
 			owner: "Ada", custom: 1, features: { reviewRequests: false },
 		}]],
 	});
@@ -120,12 +121,12 @@ test("clears the only model pin in a JSONC agent with a trailing comma", () => {
 	const project = join(dir, "project");
 	mkdirSync(project);
 	const projectFile = join(project, "opencode.jsonc");
-	writeFileSync(projectFile, `{"agents":{"pr-planner":{"model":"example/model" /* keep */,},},}`);
-	const result = run("--project", project, "--project-model", "pr-planner=global");
+	writeFileSync(projectFile, `{"agents":{"pr-advisor":{"model":"example/model" /* keep */,},},}`);
+	const result = run("--project", project, "--project-model", "pr-advisor=global");
 	expect(result.exitCode).toBe(0);
 	const text = readFileSync(projectFile, "utf8");
 	expect(text).toContain("/* keep */");
-	expect(parse(text).agents["pr-planner"]).toEqual({});
+	expect(parse(text).agents["pr-advisor"]).toEqual({});
 });
 
 test("defaults to no review requests and refuses to overwrite custom agents", () => {
@@ -134,11 +135,10 @@ test("defaults to no review requests and refuses to overwrite custom agents", ()
 	expect(JSON.parse(preview.stdout.toString()).options.features.reviewRequests).toBe(false);
 	expect(JSON.parse(preview.stdout.toString()).models).toEqual({
 		"pr-lead": "openrouter/openai/gpt-6-luna#high",
-		"pr-planner": "openrouter/google/gemini-4-neon#low",
 	});
 
 	mkdirSync(join(dir, "agents"));
-	const path = join(dir, "agents", "pr-planner.md");
+	const path = join(dir, "agents", "pr-advisor.md");
 	writeFileSync(path, "My custom agent");
 	const result = run("--replace-agent-links");
 	expect(result.exitCode).toBe(1);
@@ -150,7 +150,7 @@ test("defaults to no review requests and refuses to overwrite custom agents", ()
 
 test("agent definitions leave model selection to OpenCode config", () => {
 	const builtIn = new URL("../agents/", import.meta.url);
-	for (const agent of ["pr-lead", "pr-planner", "pr-advisor", "pr-reviewer", "pr-review-finder", "pr-review-skeptic", "pr-review-writer", "assistant"]) {
+	for (const agent of ["pr-lead", "pr-advisor", "pr-reviewer", "pr-review-finder", "pr-review-skeptic", "pr-review-writer", "assistant"]) {
 		const frontmatter = readFileSync(new URL(`${agent}.md`, builtIn), "utf8").split(/^---\r?$/m, 3)[1];
 		expect(frontmatter).toBeDefined();
 		expect(frontmatter).not.toMatch(/^(model|variant):/m);

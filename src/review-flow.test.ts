@@ -386,7 +386,7 @@ test("a lookup that fails for another reason surfaces the real errors, starts no
 
 test("only the owner's normal top-level chat can start a review, for an open PR and with permission", async () => {
 	const app = setup({ nodes: [] });
-	for (const agent of ["pr-lead", "pr-planner", "pr-advisor", "assistant", "pr-reviewer", "pr-review-finder", "pr-review-skeptic", "pr-review-writer"]) {
+	for (const agent of ["pr-lead", "pr-advisor", "assistant", "pr-reviewer", "pr-review-finder", "pr-review-skeptic", "pr-review-writer"]) {
 		app.sessions.set(agent, { id: agent, agent });
 		await expect(app.executeStart({ pr: url(1) }, agent)).rejects.toThrow("normal top-level session");
 	}

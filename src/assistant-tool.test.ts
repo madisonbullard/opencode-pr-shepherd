@@ -4,7 +4,6 @@ import { parseRemote } from "./assistant-wire";
 
 test("only PR agents may tell the assistant", () => {
 	expect(tellSource("pr-lead")).toBe("pr-lead");
-	expect(tellSource("pr-planner")).toBe("pr-planner");
 	expect(tellSource("pr-advisor")).toBe("pr-advisor");
 	expect(tellSource("pr-reviewer")).toBe("pr-reviewer");
 	expect(() => tellSource("build")).toThrow("Only PR leads");

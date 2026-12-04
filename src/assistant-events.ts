@@ -5,7 +5,7 @@ export const ASSISTANT_INBOX = "assistant/inbox/";
 
 export type AssistantEvent = {
 	id: string;
-	// Which feature or agent reported it.
+	// Which feature or agent reported it. The retired planner source is retained for queued events.
 	source: "review-requests" | "pr-lead" | "pr-planner" | "pr-advisor" | "pr-reviewer";
 	// review_finished: an automated review of someone else's PR finished.
 	// understanding_change: a change or finding that alters how a system works.

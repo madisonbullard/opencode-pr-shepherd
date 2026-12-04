@@ -5,6 +5,7 @@ import type { AssistantEvent } from "./assistant-events";
 
 export const ASSISTANT = "assistant";
 // Sessions that automated features own. They are not the owner's own work.
+// Historical planner sessions still count as automated, not as user work.
 export const AUTOMATED = [ASSISTANT, "pr-lead", "pr-planner", "pr-advisor", "pr-reviewer", "pr-review-finder", "pr-review-skeptic", "pr-review-writer"];
 // One message holds at most this many events. The rest wait for the next pulse.
 export const BATCH_LIMIT = 10;

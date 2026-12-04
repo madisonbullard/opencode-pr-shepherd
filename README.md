@@ -2,10 +2,9 @@
 
 An [OpenCode](https://opencode.ai) plugin that gives each pull request its own
 `pr-lead` agent session. The plugin watches GitHub and wakes the lead only for
-material changes. A cheaper lead executes exact batches from one persistent
-strong planner. The planner owns CI diagnosis, fixes, review decisions, and
-final advisor synthesis. The session that opened the PR stays the parent agent
-and handles all contact with the user.
+material changes. The lead plans and fixes the PR, handles CI and feedback,
+and makes review decisions with input from independent advisors. The session
+that opened the PR stays the parent agent and handles all contact with the user.
 
 The plugin has two more features. It reviews PRs that other people ask you to
 review, and it runs one assistant session that tells you about changes that
@@ -30,11 +29,10 @@ Setup asks for your name, the features you want, review scope and policy,
 timing, and agent models. It shows the changes and asks before it writes.
 A new setup leaves review requests off. Choose `dry-run` for local reports
 or `live` to permit posting reviews to GitHub. Use `opencode models` to find
-model IDs. If you do not use OpenRouter, choose available models for the lead
-and planner instead of the suggested models. An ID without `#variant` uses
-the model's default reasoning.
+model IDs. If you do not use OpenRouter, choose an available model for the
+lead. An ID without `#variant` uses the model's default reasoning.
 
-Setup adds the local plugin and links its eight agent definitions into
+Setup adds the local plugin and links its seven agent definitions into
 OpenCode's `agents/` directory. Keep the checkout in place. It preserves
 unrelated settings and JSONC comments. It looks in `OPENCODE_CONFIG_DIR`,
 then `$XDG_CONFIG_HOME/opencode`, then `~/.config/opencode`. Use `--config`
@@ -42,6 +40,10 @@ to select a different file or resolve an ambiguity if both `opencode.json`
 and `opencode.jsonc` exist. When moving from another Shepherd checkout, add
 `--replace-agent-links` to repoint existing links. Setup does not overwrite
 custom agent files.
+
+When upgrading from the separate planner workflow, remove any old
+Shepherd-managed `agents/pr-planner.md` link and `pr-planner` model pin from
+OpenCode config. Existing leads can continue with their saved advisor rounds.
 
 ### Prefill answers or run without prompts
 
@@ -54,9 +56,8 @@ bun run setup --non-interactive --dry-run --json \
   --owner Ada \
   --review-requests dry-run --review-orgs acme \
   --model 'pr-lead=openai/gpt-6.2-sol#medium' \
-  --model 'pr-planner=openrouter/google/gemini-4-neon' \
   --project ~/src/acme \
-  --project-model 'pr-planner=openai/gpt-6.2-sol#high'
+  --project-model 'pr-lead=openai/gpt-6.2-sol#high'
 ```
 
 Run `bun run setup --help` for all options. `--policy-dir` points at an existing
@@ -135,7 +136,7 @@ For each review the plugin:
 ### Start a review by hand
 
 `shepherd.review_request_start` starts the same review flow for one PR now. Use
-it from your normal chat session. PR leads, planners, advisors, reviewers, the
+it from your normal chat session. PR leads, advisors, reviewers, the
 assistant, and sub-sessions cannot call it. It works without a review request and
 for any owner, outside `reviewRequests.orgs` too. The PR must be open, except for a
 dry run: a dry run can also review a merged or closed PR at its final head
@@ -237,73 +238,23 @@ passes them along. If the folder has no rules of one kind, or no folder is set,
 the short neutral rules in `policy/defaults/` apply. Keep private rules out of
 this repository.
 
-## Cheaper execution, strong planning
+## Lead models and worktrees
 
-For a new installation, setup suggests **GPT-6 Luna, high reasoning** for the
-lead and **Gemini 4 Neon, high reasoning** for the persistent `pr-planner`.
-The model pins live under `agents` in OpenCode config so global and project
-settings can override them. If an older manual installation relied on the
-model pins in the Markdown files, set its lead and planner models during
-setup. Review advisors keep their own model configuration.
-New lead sessions explicitly select the configured lead model instead of
-inheriting the origin's model.
+Setup suggests **GPT-6 Luna, high reasoning** for new installations. Global
+and project model settings can override it. New leads select the configured
+lead model instead of inheriting the origin's model. Existing lead sessions
+keep their selected model and advisor reports.
 
-The split is more than a prompt:
-
-- `shepherd.work_status` is a direct tool, available without Code Mode. It
-  returns the planner session ID, phase, next exact action, and last receipt.
-  The planner sees all receipts from the last batch; the executor sees only
-  the last one. Large results are capped and marked as truncated.
-- Only a direct, non-forked `pr-planner` child can call `work_plan`, create
-  a panel with `review_plan`, or synthesize it with `review_finish`. The
-  first planner binds to the lead. Later tasks must resume that session.
-  A missing session permits replacement; lookup errors do not.
-- A work plan holds a goal and at most 12 ordered actions. Each action gives
-  a tool ID, exact JSON input, expected result, and stop condition. For Code
-  Mode tools it also gives a static tool path. The plugin builds a one-call
-  transport script; the executor cannot add arbitrary code or HTTP requests.
-- The tool hook reserves the exact next action before it runs. A missing
-  receipt blocks retries. Tool errors and nonzero or unknown shell exits stop
-  the batch. The executor calls `work_stop` for a semantic mismatch; the
-  plugin cannot decide whether natural-language output meets an expectation.
-- Plans expire after 30 minutes. Changes to the head, base, PR state, lead
-  directory, saved panel, approvals, parent instructions, or observed material
-  events require fresh planning. Unknown GitHub freshness blocks execution.
-- Use the native `shepherd_worktree_adopt` as the final planned action to bind
-  an existing clean linked Git worktree to the lead. It checks the GitHub
-  origin, current open PR head, and other active sessions before requesting a
-  move. On later lead `work_status` calls, Shepherd can return a misplaced lead
-  to that recorded worktree once, after repeating the checks. The next plan
-  must wait until the move is observed and verified; the old batch is stale.
-  A pending or rejected move is shown in `shepherd.status` and is not retried
-  automatically. Worktrees that were never adopted are not inferred.
-- The lead is the only source writer and applies the planner's literal patches.
-  No generic worker can replace the planner or become a second writer. The
-  plugin blocks write steps while direct advisors run. Advisors remain fresh,
-  independent lead children and submit their own reports as before.
-- Read tools, planner handoffs, stopping, and factual blocker messages remain
-  available without a plan. A saved empty batch means wait for an event, not
-  repeatedly call the planner. A plan never grants user approval.
-
-This is a workflow guard, not a security sandbox. The planner is trusted,
-Code Mode tool calls still use normal hooks, and shell commands still depend on
-the host and its permissions. The planner has no edit or child-agent permission;
-its shell guard permits only a small set of read commands.
+The lead calls `shepherd_worktree_adopt` to verify and adopt a clean linked
+worktree at the open PR head. The tool checks the repository and other active
+sessions before requesting the move. After the move boundary the lead calls
+`shepherd_worktree_status` to confirm its directory. That tool can also return
+a misplaced lead to its recorded worktree after repeating the checks. Pending
+or blocked moves appear in `shepherd.status`. Worktrees that were never adopted
+are not inferred.
 
 Use an absolute local package path. A `~` package spec can enter the npm cache
 instead of loading as a local plugin, which can leave old code active.
-
-New handoffs enable planned execution before the first task. An existing lead
-enters planned mode on its next model request, or when it first calls
-`work_status`; there is no bulk wake or restart.
-Existing sessions keep their selected model. Change that model explicitly if
-you also want them to use the cheaper executor. Legacy panels remain valid:
-switching roles alone does not create a new review round.
-
-Lower lead cost is not proof of lower total cost. Before expanding use, compare
-total billed usage per completed PR, elapsed time, failed actions, repeated panel
-rounds, and user interventions. Include planner, advisor, cache, and reasoning
-usage. No dollar savings or quality parity are assumed.
 
 ## Archived background sessions
 
@@ -324,9 +275,8 @@ refresh the Desktop bundle.
 
 ## Prompts and context
 
-`agents/pr-lead.md` holds the compact execution rules. `agents/pr-planner.md`
-holds lifecycle decisions and `agents/pr-advisor.md` holds independent review
-rules. The plugin adds no lifecycle rule text to their system context.
+`agents/pr-lead.md` holds the lifecycle and planning rules.
+`agents/pr-advisor.md` holds the independent review rules. The plugin adds no lifecycle rule text to their system context.
 Top-level sessions that are not leads get short origin rules:
 open PRs as drafts, stay the parent, relay the lead's decisions, and treat agent
 messages as not approval. Subagents never get them. The only line injected into
@@ -447,8 +397,7 @@ the lead handles it normally. It does not poll for a reset or ask for a waiver.
 ## Independent advisor panels
 
 Every tracked PR needs a panel before its first review brief, ready transition,
-human reviewer request, or merge. In planned mode, the planner chooses the domains and splits
-them across fresh `pr-advisor` subagents. There are no fixed reviewer roles.
+human reviewer request, or merge. The lead chooses the domains and splits them across fresh `pr-advisor` subagents. There are no fixed reviewer roles.
 The normal starting point is **3–5 independent advisors**, each with a focused
 bundle of related domains. Do not default to two generalists dividing the
 whole catalog, or create one advisor per topic. Split broad or unrelated
@@ -456,7 +405,7 @@ bundles. Add advisors for wider scope, high risk, or a useful second view of
 a critical contract.
 
 Two advisors remain valid for a small, low-risk change when two distinct views
-are enough. The planner chooses the count and grouping and records a short reason
+are enough. The lead chooses the count and grouping and records a short reason
 for exceptions in the optional plan `rationale`. This is guidance, not a new
 approval step or headcount gate. Existing two-advisor rounds stay valid; do not
 restart a panel only to change its size. Roles are not fixed, and domains can
@@ -469,7 +418,7 @@ The workflow is:
    compatibility, prior art, simplicity, consistency, security, failure
    recovery, tests, evidence, and scope. The security and recovery baseline
    includes a risk check; select deeper related domains when it finds risk.
-2. The planner calls `shepherd.review_plan` with a neutral requirements brief,
+2. The lead calls `shepherd.review_plan` with a neutral requirements brief,
    advisor IDs, domain lists, and focus. It must assign or give an exclusion
    reason for every non-baseline domain. A domain with missing evidence is
    not "not applicable." The tool pins the round to GitHub's full head and base
@@ -482,7 +431,7 @@ The workflow is:
    It records the session's assignment binding, but changes no PR or report.
    It needs no GitHub access. Submission saves locally checked evidence; the
    lead and action gates still check current revision freshness.
-   Advisors must not call lead/planner `review_status`.
+   Advisors must not call lead-only `review_status`.
    They do not see the lead's verdict or other reports. The lead must not edit
    the workspace while they run.
 4. Each advisor calls `shepherd.review_submit` itself. It submits explicit
@@ -494,12 +443,12 @@ The workflow is:
 5. `shepherd.review_status` returns versioned JSON text, including full saved
    reports and prompts for missing assignments. Parse once with `JSON.parse`;
    do not recover data by splitting Markdown. Advisors cannot read these reports.
-6. The planner validates findings and gives the lead exact fixes with red-green tests.
+6. The lead validates findings and fixes real defects with red-green tests.
    Any head or base commit change requires a new round and fresh advisors.
    This deliberately uses full new rounds, not automatic carry-forward of
    apparently unaffected reports. A failed advisor can be replaced in a new
    round. Old rounds remain saved.
-7. The planner calls `shepherd.review_finish` with the final scorecard, confidence,
+7. The lead calls `shepherd.review_finish` with the final scorecard, confidence,
    recommendation (`merge`, `revise`, or `abstain`), summary, disagreements,
    and finding decisions. For a merge recommendation, every advisor must have
    reported, every selected domain must have been assessed, and all five final
@@ -693,14 +642,14 @@ notes, and no phone alerts.
   ask it questions there. It uses read-only tools.
 - **Your work.** The poller reads your recent sessions with the local
   `opencode api` command (read-only GET calls). It uses root sessions from the
-  last `workWindowDays` days and skips the assistant, PR leads, planners,
+  last `workWindowDays` days and skips the assistant, PR leads,
   advisors and reviewers. For each session it keeps the folder, the Git repo
   (from `origin`), and the files the session changed (from the changed-file list
   on each assistant message). The compact result is stored at `assistant/work-model`.
   The model is rebuilt when events wait and at least every five minutes. A rebuild
   reads the changed files of at most ten sessions that changed since the last read.
 - **Events.** Features add events under `assistant/inbox/` (see
-  `src/assistant-events.ts`). PR leads, planners, advisors and reviewers can call
+  `src/assistant-events.ts`). PR leads, advisors and reviewers can call
   `shepherd.tell_assistant` for a major finding that changes how a system works.
   Finished reviews of other people's PRs add events too.
 - **Relevance.** An event matters when its repo is in your work model and one of
