@@ -49,6 +49,24 @@ test("a head that failed twice waits for a new head", () => {
 	expect(failure(state, sha("c")).failed).toEqual({ head: sha("c"), count: 1 });
 });
 
+test("a review that ended on a provider limit waits for the reset without using up the head's failures", () => {
+	const run: Run = { ...candidate(1), dryRun: false };
+	const running: State = { requestedAt: 1, running: { session: "s", at: 0, worktree: "w", run } };
+	const reset = Date.parse("2026-12-04T00:00:00.000Z");
+	const limit = { at: reset - 60_000, type: "provider.auth", message: "Key limit exceeded (daily limit). $1002 of $1000 used; resets 2026-12-04T00:00:00.000Z." };
+	let state = afterEnd(running, "failed", limit);
+	expect(state).toEqual({ requestedAt: 1, waiting: { head: run.head, count: 1, until: reset + 60_000 } });
+	expect(wantsReview(candidate(1), state, reset)).toBe(false);
+	expect(wantsReview(candidate(1, sha("c")), state, reset)).toBe(true);
+	expect(wantsReview(candidate(1), state, reset + 60_000)).toBe(true);
+	for (let retry = 2; retry <= 6; retry++) state = afterEnd({ ...state, running: running.running }, "failed", limit);
+	expect(state.waiting?.count).toBe(6);
+	expect(state.failed).toBeUndefined();
+	expect(afterEnd({ ...state, running: running.running }, "failed", limit)).toEqual({ requestedAt: 1, failed: { head: run.head, count: 1 } });
+	expect(afterEnd({ ...state, running: running.running, reviewed: run.head }, "done")).toEqual({ requestedAt: 1, reviewed: run.head });
+	expect(decodeState(JSON.parse(JSON.stringify(state)))).toEqual(state);
+});
+
 test("one pulse starts the oldest waiting request", () => {
 	const states = new Map<string, State | undefined>([
 		[prKey(candidate(1)), { requestedAt: 30 }],

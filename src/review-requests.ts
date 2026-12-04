@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { label, segments, words } from "./core";
+import { MAX_RETRIES, retryAt, type ProviderFailure } from "./provider-retry";
 
 export const REVIEWER = "pr-reviewer";
 export const REVIEW_CHILDREN = ["pr-review-finder", "pr-review-skeptic", "pr-review-writer"] as const;
@@ -61,19 +62,24 @@ export type State = {
 	// A running review: its session, start time, worktree folder, and task.
 	running?: { session: string; at: number; worktree: string; run: Run };
 	failed?: { head: string; count: number };
+	// Reviews that ended on a provider error (such as a spend limit) wait for the provider, not a new head.
+	waiting?: { head: string; count: number; until: number };
 };
 
 export function decodeState(value: unknown): State | undefined {
 	if (typeof value !== "object" || value === null) return undefined;
-	const raw: { requestedAt?: unknown; reviewed?: unknown; running?: unknown; failed?: { head?: unknown; count?: unknown } | null } = value;
+	const raw: { requestedAt?: unknown; reviewed?: unknown; running?: unknown; failed?: { head?: unknown; count?: unknown } | null; waiting?: { head?: unknown; count?: unknown; until?: unknown } | null } = value;
 	if (typeof raw.requestedAt !== "number") return undefined;
 	const failed = raw.failed && typeof raw.failed.head === "string" && typeof raw.failed.count === "number" ? { head: raw.failed.head, count: raw.failed.count } : undefined;
+	const waiting = raw.waiting && typeof raw.waiting.head === "string" && typeof raw.waiting.count === "number" && typeof raw.waiting.until === "number"
+		? { head: raw.waiting.head, count: raw.waiting.count, until: raw.waiting.until } : undefined;
 	const running = decodeRunning(raw.running);
 	return {
 		requestedAt: raw.requestedAt,
 		...(typeof raw.reviewed === "string" ? { reviewed: raw.reviewed } : {}),
 		...(running ? { running } : {}),
 		...(failed ? { failed } : {}),
+		...(waiting ? { waiting } : {}),
 	};
 }
 
@@ -89,9 +95,10 @@ function decodeRunning(value: unknown): State["running"] {
 	};
 }
 
-export function wantsReview(candidate: Candidate, state: State | undefined): boolean {
+export function wantsReview(candidate: Candidate, state: State | undefined, now = Date.now()): boolean {
 	if (state?.running) return false;
 	if (state?.reviewed === candidate.head) return false;
+	if (state?.waiting?.head === candidate.head && now < state.waiting.until) return false;
 	return !(state?.failed?.head === candidate.head && state.failed.count >= MAX_FAILURES);
 }
 
@@ -113,9 +120,14 @@ export function settle(state: State, now: number, busy: boolean): "running" | "d
 
 export const failure = (state: State, head: string): State => ({ ...state, failed: { head, count: state.failed?.head === head ? state.failed.count + 1 : 1 } });
 
-export function afterEnd(state: State, outcome: "done" | "failed"): State {
-	const { running, ...rest } = state;
-	return outcome === "done" || !running ? rest : failure(rest, running.run.head);
+// A provider failure waits for `retryAt` instead of counting, up to MAX_RETRIES times for one head.
+export function afterEnd(state: State, outcome: "done" | "failed", provider?: ProviderFailure): State {
+	const { running, waiting, ...rest } = state;
+	if (outcome === "done" || !running) return rest;
+	const head = running.run.head;
+	const count = waiting?.head === head ? waiting.count + 1 : 1;
+	if (provider && count <= MAX_RETRIES) return { ...rest, waiting: { head, count, until: retryAt(provider, count - 1) } };
+	return failure(rest, head);
 }
 
 export function reviewTask(run: Run, policyDir: string | undefined): string {

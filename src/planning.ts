@@ -263,7 +263,7 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 		});
 	});
 	return {
-		enabled, enable, assertPlanner,
+		enabled, enable, assertPlanner, planner: bound,
 		async invalidate(entry: Tracked) {
 			if (await enabled(entry)) await serial(lock(entry), async () => { await ctx.storage.set(`${prefix(entry)}/event`, randomUUID()); });
 		},

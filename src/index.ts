@@ -1,5 +1,5 @@
 import { appendFileSync, mkdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Plugin } from "@opencode/plugin";
@@ -50,6 +50,7 @@ import { emitAssistantEvent } from "./assistant-events";
 import { parseTell, tellSource, TELL_ASSISTANT_DESCRIPTION, TELL_ASSISTANT_INPUT } from "./assistant-tool";
 import { wireAssistant } from "./assistant-wire";
 import { planning, planningRevision } from "./planning";
+import { decideRetry, decodeRetry, idlePath, parseProviderFailure, shortError } from "./provider-retry";
 import { reviewRequests } from "./review-flow";
 import { settings } from "./settings";
 
@@ -167,6 +168,7 @@ export default Plugin.define({
 			await ctx.storage.remove(`native-flow/${key(pr)}`);
 			await ctx.storage.remove(`review/${key(pr)}`);
 			await ctx.storage.remove(`review-recovery/${key(pr)}`);
+			await ctx.storage.remove(`retry/${key(pr)}`);
 			await ctx.storage.remove(`approval/pr/${key(pr)}`);
 		}
 
@@ -1191,6 +1193,8 @@ export default Plugin.define({
 		}
 
 		const gone = (sessionID: string) => ctx.session.get({ sessionID }).then(() => false, missing);
+		// Leads woken during this poll. The busy list is read once per poll, so it cannot show them.
+		const woken = new Set<string>();
 		let activity: Promise<{ [sessionID: string]: { type: string } }> | undefined;
 		function activeSessions() {
 			// This installed plugin SDK does not expose session.active. Use the authenticated API.
@@ -1202,9 +1206,58 @@ export default Plugin.define({
 				});
 		}
 
+		// A lead or planner turn that ended on a provider error lost the message that woke it.
+		// Retry once per failure when the provider should answer again. Tell the origin when retries run out.
+		async function retryProviderFailure(entry: Tracked): Promise<boolean> {
+			const name = `retry/${key(entry.pr)}`;
+			const lead = await ctx.session.get({ sessionID: entry.sessionID });
+			if (lead.agent !== LEAD || lead.outcome === "interrupted" || !statSync(lead.location.directory, { throwIfNoEntry: false })?.isDirectory()) return false;
+			let subject = lead.outcome === "failed" ? entry.sessionID : undefined;
+			if (!subject) {
+				const planner = await execution.planner(entry);
+				if (planner && (await ctx.session.get({ sessionID: planner })).outcome === "failed") subject = planner;
+			}
+			const previous = decodeRetry(await ctx.storage.get(name));
+			if (!subject) {
+				if (previous) await ctx.storage.remove(name);
+				return false;
+			}
+			if (await treeBusy(entry.sessionID)) return false;
+			const failure = parseProviderFailure(await run("opencode", ["api", "get", idlePath(subject)], HOME, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])));
+			if (!failure) return false;
+			const decision = decideRetry(previous, failure, Date.now());
+			const who = subject === entry.sessionID ? "the lead" : `its planner ${subject}`;
+			if (decision.action === "escalate") {
+				await ctx.storage.set(name, decision.state);
+				const title = entry.pr.title.trim().replace(/[\\[\]]/g, "\\$&") || label(entry.pr);
+				await tellOrigin(entry, `PR lead blocker for [${title}](${entry.pr.url}): ${who} failed again on a provider error after ${decision.state.attempts} retries (latest: ${shortError(failure)}). The shepherd stopped retrying. Change the model or provider, then ask the lead to resume.`);
+				return false;
+			}
+			if (decision.action !== "retry") {
+				if (JSON.stringify(previous) !== JSON.stringify(decision.state)) await ctx.storage.set(name, decision.state);
+				return false;
+			}
+			const hours = Math.round((Date.now() - decision.state.since) / 3_600_000);
+			const outage = hours >= 1 ? ` Work stopped for about ${hours} hour${hours === 1 ? "" : "s"}, so GitHub events and parent messages from that time may be unhandled.` : "";
+			const resume = subject === entry.sessionID
+				? "Read fresh PR state with gh and shepherd_work_status, then continue what the failed turn was doing."
+				: "Resume the planner with the subagent tool and the same sessionID, give it fresh facts, and follow its plan.";
+			await ctx.session.synthetic({
+				id: `msg_shepherd_retry_${createHash("sha256").update(JSON.stringify([entry.sessionID, subject, failure.at])).digest("hex")}`,
+				sessionID: entry.sessionID,
+				text: `PR shepherd: ${subject === entry.sessionID ? "your last turn" : `your persistent planner (${subject})`} failed at ${new Date(failure.at).toISOString()} with a provider error (${shortError(failure)}). The provider should answer again, so this is retry ${decision.attempt}.${outage} ${resume} Not approval; keep all pauses and scope limits.`,
+				delivery: "queue",
+				resume: true,
+				metadata: { source: "pr-shepherd-provider-retry", authority: "observation" },
+			});
+			await ctx.storage.set(name, decision.state);
+			return true;
+		}
+
 		async function poll(entries: readonly Tracked[]) {
 			if (entries.length === 0) return;
 			activity = undefined;
+			woken.clear();
 			let results: (Snapshot | undefined)[];
 			try {
 				results = await snapshots(entries.map((entry) => entry.pr), HOME, controller.signal);
@@ -1219,7 +1272,8 @@ export default Plugin.define({
 					if (snapshot) {
 						await ctx.storage.remove(`monitor/${key(entry.pr)}`);
 						await pulse(entry, snapshot);
-						if (snapshot.state === "OPEN" && snapshot.baseOid) {
+						if (!woken.has(entry.sessionID) && await retryProviderFailure(entry).catch((error) => { report(`could not retry ${label(entry.pr)}`, error); return false; })) woken.add(entry.sessionID);
+						if (snapshot.state === "OPEN" && snapshot.baseOid && !woken.has(entry.sessionID)) {
 							await panel.recover(entry, { head: snapshot.headOid, base: snapshot.baseOid }, activeSessions, controller.signal, async (stalled, message) => {
 								const title = stalled.pr.title.trim().replace(/[\\[\]]/g, "\\$&") || label(stalled.pr);
 								await tellOrigin(stalled, `PR lead stall alert for [${title}](${stalled.pr.url}):\n\n${message}`);
@@ -1266,6 +1320,7 @@ export default Plugin.define({
 				await ctx.storage.set(`cursor/${prKey}`, next);
 			}
 			if (next.delivery) {
+				woken.add(entry.sessionID);
 				await ctx.session.synthetic({
 					id: next.delivery.id,
 					sessionID: entry.sessionID,

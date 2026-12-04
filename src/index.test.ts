@@ -50,6 +50,8 @@ type Options = {
 	afterDelivery?: () => void;
 	children?: { id: string; created: number; updated: number; parentID?: string; agent?: string }[];
 	leadOutcome?: "succeeded" | "failed" | "interrupted";
+	// Outcomes of other sessions, such as a failed planner.
+	outcomes?: { [sessionID: string]: "succeeded" | "failed" | "interrupted" };
 	childPageSize?: number;
 	owner?: string;
 	outcomeCoalesceMs?: number;
@@ -105,7 +107,8 @@ async function harness(options: Options = {}) {
 				if (failure) throw failure;
 				const session = sessions.find((session) => session.id === sessionID);
 				if (!session) throw notFound();
-				return { ...session, ...(options.leadOutcome && sessionID === "doc" ? { outcome: options.leadOutcome } : {}) };
+				const outcome = sessionID === "doc" ? options.leadOutcome : options.outcomes?.[sessionID];
+				return { ...session, ...(outcome ? { outcome } : {}) };
 			},
 			async generate() { return { text: "Parent summary" }; },
 			async create(input: { title?: string; agent?: string; model?: object; location?: { directory: string } }) {
@@ -718,6 +721,105 @@ test("an interrupted lead stays stopped even when panel recovery is enabled", as
 	try {
 		await app.settled();
 		expect(app.sent).toEqual([]);
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+function idleFailure(at: number, type = "provider.auth", reset = at + 60 * 60_000) {
+	const message = `Key limit exceeded (daily limit). Manage it using https://openrouter.ai/workspaces/default/keys/abc $1002.43 of $1000.00 used; resets ${new Date(reset).toISOString()}. Limit: Per-API key limit.`;
+	return JSON.stringify({ data: [{ id: "msg_idle", type: "idle", outcome: "failed", time: { created: at }, error: { type, message } }] });
+}
+
+test("a lead that failed on a spend limit is retried once after the reset, not on every poll", async () => {
+	const failedAt = Date.now() - 3 * 60 * 60_000;
+	const tools = commands({ code: 0, stdout: idleFailure(failedAt) });
+	const stored = new Map<string, unknown>();
+	try {
+		for (let poll = 0; poll < 2; poll++) {
+			const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, leadOutcome: "failed" });
+			try {
+				await app.settled();
+				expect(app.sent).toHaveLength(poll === 0 ? 1 : 0);
+				if (!poll) {
+					expect(app.sent[0]).toMatchObject({ sessionID: "doc", metadata: { source: "pr-shepherd-provider-retry", authority: "observation" } });
+					expect(app.sent[0].text).toContain("your last turn failed");
+					expect(app.sent[0].text).toContain("provider.auth: Key limit exceeded (daily limit).");
+					expect(app.sent[0].text).toContain("retry 1");
+					expect(app.sent[0].text).toContain("about 3 hours");
+					expect(app.sent[0].text).toContain("Not approval");
+					expect(app.sent[0].text).not.toContain("openrouter.ai");
+				}
+			} finally { await app.cleanup?.(); }
+		}
+		expect(tools.calls()).toContain("api get /api/session/doc/message?type=idle&limit=1&order=desc");
+	} finally { tools.restore(); }
+});
+
+test("a lead stays quiet until the named spend-limit reset passes", async () => {
+	const failedAt = Date.now() - 60_000;
+	const tools = commands({ code: 0, stdout: idleFailure(failedAt, "provider.auth", Date.now() + 60 * 60_000) });
+	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, leadOutcome: "failed" });
+	try {
+		await app.settled();
+		expect(app.sent).toEqual([]);
+		expect(app.stored.get("retry/acme/docs/1")).toEqual({ since: failedAt, failedAt, attempts: 0 });
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("a lead whose persistent planner failed on a provider error is told to resume that planner", async () => {
+	const tools = commands({ code: 0, stdout: idleFailure(Date.now() - 2 * 60 * 60_000) });
+	const stored = new Map<string, unknown>([["execution/doc/planner", "planner"]]);
+	const children = [{ id: "planner", agent: "pr-planner", created: 0, updated: 0 }];
+	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, children, leadOutcome: "succeeded", outcomes: { planner: "failed" } });
+	try {
+		await app.settled();
+		expect(app.sent).toHaveLength(1);
+		expect(app.sent[0].sessionID).toBe("doc");
+		expect(app.sent[0].text).toContain("your persistent planner (planner) failed");
+		expect(app.sent[0].text).toContain("same sessionID");
+		expect(tools.calls()).toContain("api get /api/session/planner/message?type=idle&limit=1&order=desc");
+	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("provider retries skip busy leads and failures that are not provider errors", async () => {
+	for (const scenario of ["busy", "unknown-error"]) {
+		const failedAt = Date.now() - 3 * 60 * 60_000;
+		const tools = commands({ code: 0, stdout: idleFailure(failedAt, scenario === "unknown-error" ? "unknown" : "provider.auth") });
+		const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, leadOutcome: "failed", running: scenario === "busy" ? new Set(["doc"]) : undefined });
+		try {
+			await app.settled();
+			expect(app.sent).toEqual([]);
+		} finally { await app.cleanup?.(); tools.restore(); }
+	}
+});
+
+test("a lead that keeps failing after the last retry is escalated to its origin once", async () => {
+	const failedAt = Date.now() - 3 * 60 * 60_000;
+	const tools = commands({ code: 0, stdout: idleFailure(failedAt, "provider.transport", 0) });
+	const stored = new Map<string, unknown>([["retry/acme/docs/1", { since: failedAt - 1, failedAt: failedAt - 1, attempts: 6, sentFor: failedAt - 1 }]]);
+	try {
+		for (let poll = 0; poll < 2; poll++) {
+			const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, leadOutcome: "failed" });
+			try {
+				await app.settled();
+				expect(app.sent).toHaveLength(poll === 0 ? 1 : 0);
+				if (!poll) {
+					expect(app.sent[0].sessionID).toBe("socket");
+					expect(app.sent[0].text).toContain("PR lead blocker");
+					expect(app.sent[0].text).toContain("after 6 retries");
+					expect(app.sent[0].text).toContain("stopped retrying");
+				}
+			} finally { await app.cleanup?.(); }
+		}
+	} finally { tools.restore(); }
+});
+
+test("a retried lead does not also get a panel recovery reminder in the same poll", async () => {
+	const { stored, response } = stalledReview();
+	const tools = commands({ code: 0, stdout: idleFailure(Date.now() - 3 * 60 * 60_000) }, response);
+	const app = await harness({ directory: HOME, entries: [entries[0]], tracking: true, stored, leadOutcome: "failed" });
+	try {
+		await app.settled();
+		expect(app.sent.map((message) => message.metadata)).toEqual([{ source: "pr-shepherd-provider-retry", authority: "observation" }]);
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 

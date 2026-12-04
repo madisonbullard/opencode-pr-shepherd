@@ -8,6 +8,7 @@ import { emitAssistantEvent } from "./assistant-events";
 import { AUTOMATED } from "./assistant";
 import { isPullRequestURL, label, parsePullRequest } from "./core";
 import { serial } from "./lock";
+import { idlePath, parseProviderFailure } from "./provider-retry";
 import { loadRules } from "./review-policy";
 import {
 	afterEnd, clonePath, failure, decodeState, inOrgs, MARKER, parseReview, parseSearch, pick, prKey, renderReport, renderReview, REVIEW_AGENTS, REVIEWER,
@@ -125,7 +126,10 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		if (busy) await Promise.resolve().then(() => ctx.session.interrupt({ sessionID: running.session })).catch((error) => deps.report(`could not stop review session ${running.session}`, error));
 		await cleanup(running.run, running.worktree);
 		await ctx.storage.remove(`${SESSION}${running.session}`);
-		await update(running.run, (state) => state && afterEnd(state, outcome));
+		const provider = outcome === "failed" && !busy
+			? await deps.run("opencode", ["api", "get", idlePath(running.session)], home, within(15_000)).then(parseProviderFailure, () => undefined)
+			: undefined;
+		await update(running.run, (state) => state && afterEnd(state, outcome, provider));
 	}
 
 	// Asks the plugin API three times, then the local `opencode api` command. Only a not-found answer means missing.
