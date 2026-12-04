@@ -659,11 +659,22 @@ export default Plugin.define({
 			editor.add({
 				name: "request_next_steps",
 				description: `Only when ${user} asks: send a fixed next-step reminder to a tracked PR lead, in any campaign. The lead reports to its own parent only if something changed.`,
-				input: { type: "object", properties: { sessionID: { type: "string", description: "Tracked PR lead session ID from shepherd.status" } }, required: ["sessionID"], additionalProperties: false },
+				input: {
+					type: "object",
+					properties: {
+						sessionID: { type: "string", description: "Tracked PR lead session ID from shepherd.status" },
+						decision: { type: "boolean", description: `true when ${user} wants a held PR decided: the lead asks its parent to resume, keep holding, or close, even if nothing changed` },
+					},
+					required: ["sessionID"],
+					additionalProperties: false,
+				},
 				options: { namespace: "shepherd", codemode: true },
 				async execute(input, context) {
 					if (typeof input !== "object" || input === null || !("sessionID" in input) || typeof input.sessionID !== "string" || !input.sessionID.trim()) throw new Error("sessionID must be a non-empty string");
-					if (Object.keys(input).some((key) => key !== "sessionID")) throw new Error("Only sessionID is accepted; this tool sends a fixed reminder.");
+					if (Object.keys(input).some((key) => key !== "sessionID" && key !== "decision")) throw new Error("Only sessionID and decision are accepted; this tool sends a fixed reminder.");
+					const raw: { decision?: unknown } = input;
+					if (raw.decision !== undefined && typeof raw.decision !== "boolean") throw new Error("decision must be true or false");
+					const decision = raw.decision === true;
 					const sessionID = input.sessionID.trim();
 					const entry = (await tracked()).find((entry) => entry.sessionID === sessionID);
 					if (!entry) throw new Error("The target must be a tracked PR lead.");
@@ -675,13 +686,21 @@ export default Plugin.define({
 					if (!statSync(recipient.location.directory, { throwIfNoEntry: false })?.isDirectory()) {
 						throw new Error(`PR lead ${sessionID}'s working directory is missing: ${recipient.location.directory}. Its own parent must restore or move the session before a reminder can run. No reminder was sent.`);
 					}
+					// A held PR has no new event, so the normal quiet rule would keep it held forever.
+					const ask = decision
+						? `${user} wants this PR decided. Check the PR, then send your own parent one tell_origin decision question even if nothing changed: resume the work, keep holding it, or close it (only if the work is no longer needed or main already covers it, with evidence). Give the current state and your recommendation.`
+						: "Check the PR. Tell your own parent only about a new decision or material change.";
 					await ctx.session.synthetic({
 						id: `msg_shepherd_next_${context.messageID}_${sessionID}`,
 						sessionID, delivery: "queue", resume: true,
-						text: `PR shepherd next-step request from ${sender.title ?? "Untitled session"} (${sender.id}) for ${label(entry.pr)} (${entry.pr.url}). Check the PR. Tell your own parent only about a new decision or material change. Not approval.`,
-						metadata: { source: "pr-shepherd-next-steps", senderSessionID: sender.id, senderMessageID: context.messageID, authority: "agent" },
+						text: `PR shepherd next-step request from ${sender.title ?? "Untitled session"} (${sender.id}) for ${label(entry.pr)} (${entry.pr.url}). ${ask} Not approval.`,
+						metadata: { source: "pr-shepherd-next-steps", senderSessionID: sender.id, senderMessageID: context.messageID, authority: "agent", ...(decision ? { decision: true } : {}) },
 					});
-					return { content: `Reminder queued for ${label(entry.pr)}. This is not a reply: the lead stays quiet if nothing changed. Check parent messages before you claim a follow-up.` };
+					return {
+						content: decision
+							? `Decision request queued for ${label(entry.pr)}. The lead was asked to send its own parent one decision question. Check that parent for the reply.`
+							: `Reminder queued for ${label(entry.pr)}. This is not a reply: the lead stays quiet if nothing changed. Check parent messages before you claim a follow-up.`,
+					};
 				},
 			});
 			if (assistantFeed) all.add({

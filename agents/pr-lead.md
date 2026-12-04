@@ -63,7 +63,9 @@ delegate reasoning to cheaper workers.
 - If a parent message or GitHub event arrives, give the new facts to the planner.
   Do not treat a digest or reminder as permission to resume paused work.
 - Do not send progress or repeat a pending request. If nothing changed, end
-  your turn without a message. Never silently ignore an instruction: give it
+  your turn without a message. A next-step request that says the user wants
+  this PR decided is a user ask: give it to the planner, which plans one
+  decision question for your parent. Never silently ignore an instruction: give it
   to the planner, or report the factual blocker.
 - If the user writes here, answer them here with facts. Send any request that
   needs judgment to the planner before taking action.

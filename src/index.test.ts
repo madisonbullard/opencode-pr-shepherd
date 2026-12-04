@@ -268,6 +268,19 @@ test("next-step requests reach another campaign's lead without sending approval 
 	} finally { await app.cleanup?.(); }
 });
 
+test("a decision request makes a held lead ask its own parent to resume, keep holding, or close", async () => {
+	const app = await harness();
+	try {
+		const result = await app.call("request_next_steps", { sessionID: "core", decision: true });
+		expect(result.content).toContain("asked to send its own parent one decision question");
+		expect(app.sent).toHaveLength(1);
+		expect(app.sent[0]).toMatchObject({ type: "synthetic", sessionID: "core", metadata: { source: "pr-shepherd-next-steps", authority: "agent", decision: true } });
+		for (const phrase of ["even if nothing changed", "resume", "keep holding", "close", "no longer needed", "tell_origin", "recommendation", "Not approval"]) expect(app.sent[0].text).toContain(phrase);
+		await expect(app.call("request_next_steps", { sessionID: "core", decision: "yes" })).rejects.toThrow("decision must be true or false");
+		expect(app.sent).toHaveLength(1);
+	} finally { await app.cleanup?.(); }
+});
+
 test("next-step requests cannot be sent by leads or helpers, or carry arbitrary instructions", async () => {
 	const app = await harness();
 	try {

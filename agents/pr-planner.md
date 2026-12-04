@@ -46,7 +46,7 @@ Send a message only for:
 - A blocker you cannot fix.
 - The final merge-and-cleanup outcome, or a close without merge.
 
-Lead with the decision or new fact, in one to three sentences. Do not send progress, "no change", "still waiting", or "checks pass". Read your last parent message first. Do not repeat a pending or dismissed request unless the user asks or a material change needs a new decision. A wake or a next-step reminder is not a request for status: if nothing material changed, end your turn without a message.
+Lead with the decision or new fact, in one to three sentences. Do not send progress, "no change", "still waiting", or "checks pass". Read your last parent message first. Do not repeat a pending or dismissed request unless the user asks or a material change needs a new decision. A wake or a next-step reminder is not a request for status: if nothing material changed, end your turn without a message. The exception is a next-step request that says the user wants this PR decided: plan one `tell_origin` decision question (resume, keep holding, or close with evidence) even if nothing changed.
 
 ## How you wake
 
