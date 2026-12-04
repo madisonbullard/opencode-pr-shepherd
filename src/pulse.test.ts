@@ -5,11 +5,6 @@ import {
 	decodeCursor,
 	digest,
 	MARKER,
-	mergeCommand,
-	mergeProblems,
-	prTarget,
-	reviewerCommand,
-	readyCommand,
 	step,
 } from "./pulse";
 import { words } from "./core";
@@ -45,15 +40,6 @@ function thread(comments: Post[], extra: Partial<Thread> = {}): Thread {
 }
 
 const texts = (items: { text: string }[]) => items.map((item) => item.text);
-
-test("ready command parsing covers URLs, repo flags, draft undo, and GraphQL writes", () => {
-	expect(readyCommand("gh pr ready https://github.com/o/r/pull/1")).toEqual({ type: "ready", pr: "https://github.com/o/r/pull/1", repo: null });
-	expect(readyCommand("gh pr ready 1 -R o/r")).toEqual({ type: "ready", pr: "1", repo: "o/r" });
-	expect(readyCommand("gh pr ready --repo=o/r")).toEqual({ type: "ready", pr: null, repo: "o/r" });
-	expect(readyCommand("gh pr ready 1 --undo")).toBeUndefined();
-	expect(readyCommand("gh pr view 1")).toBeUndefined();
-	expect(readyCommand("gh api graphql -f 'query=mutation { markPullRequestReadyForReview(input:{pullRequestId:\"id\"}) { clientMutationId } }'")).toEqual({ type: "api" });
-});
 
 group("step", () => {
 	test("delivers material comments on the first poll, then stays quiet", () => {
@@ -243,13 +229,13 @@ group("pr-lead.md", () => {
 		expect(text).not.toContain("pr-planner");
 		expect(text).not.toContain("resource: general");
 		for (const rule of [
-			"shepherd.tell_origin", "Never ask the user for input", "not the user's approval",
+			"shepherd.tell_origin", "Never ask the user for input", "never approval",
 			"Do not send progress", "end your turn without a message", "Never wait or poll",
 			MARKER, "rate limiting", "Its existing findings, required checks, and human approvals still apply",
 			"pr-advisor", "simplicity and prior art", "Skip review only", "Cap review-fix loops at 2 passes",
 			"The user must explicitly approve", "A draft never gets reviewers",
 			"--match-head-commit", "reports MERGED", "force: false", "Leave this session archived", "Never delete a session or archive another one",
-			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", "shepherd.approve", "shepherd.ready", "shepherd.merge", 'kind: "outcome"', "parent linked worktree",
+			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", 'kind: "outcome"', "parent linked worktree",
 		]) expect(text).toContain(rule);
 	});
 	test("requires follow-up review after addressing human feedback", async () => {
@@ -262,96 +248,6 @@ group("pr-lead.md", () => {
 		const text = await read();
 		expect(text).toContain("each worktree and Rift that this PR created");
 		for (const stale of ["Preserve legacy Rift", "Inbox", "shepherd.ask", "guided review", "native form"]) expect(text).not.toContain(stale);
-	});
-});
-
-group("mergeProblems", () => {
-	const ready = snapshot({ approvers: ["sam"], reviewDecision: "APPROVED", checks: "SUCCESS" });
-	test("allows a ready PR", () => expect(mergeProblems(ready, false)).toEqual([]));
-	test("needs an approval from someone else", () => {
-		expect(mergeProblems({ ...ready, approvers: ["ada"] }, false)).toContain("no approval from another person");
-	});
-	test("needs green checks unless --auto, and never allows failed checks", () => {
-		expect(mergeProblems({ ...ready, checks: "PENDING" }, false)).toHaveLength(1);
-		expect(mergeProblems({ ...ready, checks: "PENDING" }, true)).toEqual([]);
-		expect(mergeProblems({ ...ready, checks: "FAILURE" }, true)).toEqual(["checks are FAILURE"]);
-	});
-	test("a human thread the agent answered may stay open", () => {
-		const open = thread([post("1", "sam", "?")]);
-		expect(mergeProblems({ ...ready, threads: [open], threadCount: 1 }, false)).toHaveLength(1);
-		const answered = thread([post("1", "sam", "?"), post("2", "ada", "done")]);
-		expect(mergeProblems({ ...ready, threads: [answered], threadCount: 1 }, false)).toEqual([]);
-	});
-	test("an open bot thread blocks even after a reply", () => {
-		const bot = thread([post("1", "coderabbitai[bot]", "bug"), post("2", "ada", "why?")]);
-		expect(mergeProblems({ ...ready, threads: [bot], threadCount: 1 }, false)).toHaveLength(1);
-		expect(mergeProblems({ ...ready, threads: [{ ...bot, resolved: true }], threadCount: 1 }, false)).toEqual([]);
-	});
-	test("blocks when GitHub has more threads than the guard read", () => {
-		expect(mergeProblems({ ...ready, threadCount: 101 }, false)[0]).toContain("101 review threads");
-	});
-	test("blocks drafts, closed PRs, and requested changes", () => {
-		expect(mergeProblems({ ...ready, isDraft: true, state: "CLOSED", reviewDecision: "CHANGES_REQUESTED" }, false)).toHaveLength(3);
-	});
-});
-
-group("merge commands", () => {
-	test("words respects quotes", () => {
-		expect(words(`gh pr merge --subject 'ship it' "a b" 12`)).toEqual(["gh", "pr", "merge", "--subject", "ship it", "a b", "12"]);
-	});
-	test("parses the PR, repo, and --auto", () => {
-		expect(mergeCommand("gh pr merge 12 --squash --auto -R o/r")).toEqual({ type: "merge", pr: "12", repo: "o/r", auto: true });
-		expect(mergeCommand("gh pr merge --subject 'ship it' 12")).toEqual({ type: "merge", pr: "12", repo: null, auto: false });
-	});
-	test("finds wrapped merges and API merges", () => {
-		expect(mergeCommand("env GH_REPO=o/r gh pr merge 12")?.type).toBe("merge");
-		expect(mergeCommand("gh api -X PUT repos/o/r/pulls/12/merge")).toEqual({ type: "other-merge" });
-		expect(mergeCommand("gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'")).toEqual({
-			type: "other-merge",
-		});
-	});
-	test("ignores other commands and --disable-auto", () => {
-		expect(mergeCommand("gh pr view 12")).toBeUndefined();
-		expect(mergeCommand("gh api repos/o/r/pulls/12")).toBeUndefined();
-		expect(mergeCommand("gh pr merge 12 --disable-auto")).toBeUndefined();
-	});
-	test("prTarget needs a URL or a number with a repo", () => {
-		const url = "https://github.com/o/r/pull/12";
-		expect(prTarget(url, null)).toBe(url);
-		expect(prTarget("12", "o/r")).toBe(url);
-		expect(prTarget("12", null)).toBeNull();
-		expect(prTarget(null, "o/r")).toBeNull();
-	});
-});
-
-group("reviewer commands", () => {
-	test("a draft PR created with reviewers", () => {
-		expect(reviewerCommand("gh pr create --draft --title x --reviewer sam")).toEqual({ type: "draft-create" });
-		expect(reviewerCommand("gh pr create -d -r sam,alex")).toEqual({ type: "draft-create" });
-		expect(reviewerCommand("gh pr create --draft --title 'add --reviewer flag'")).toBeUndefined();
-		expect(reviewerCommand("gh pr create --reviewer sam")).toBeUndefined();
-	});
-	test("gh pr edit --add-reviewer names its target", () => {
-		expect(reviewerCommand("gh pr edit https://github.com/o/r/pull/3 --add-reviewer sam")).toEqual({
-			type: "request",
-			pr: "https://github.com/o/r/pull/3",
-			repo: null,
-		});
-		expect(reviewerCommand("gh pr edit 3 -R o/r --add-reviewer=sam")).toEqual({ type: "request", pr: "3", repo: "o/r" });
-		expect(reviewerCommand("gh pr edit --add-reviewer sam")).toEqual({ type: "request", pr: null, repo: null });
-		expect(reviewerCommand("gh pr edit 3 --add-label bug")).toBeUndefined();
-		expect(reviewerCommand("gh pr edit 3 --remove-reviewer sam")).toBeUndefined();
-	});
-	test("API reviewer requests", () => {
-		expect(reviewerCommand("gh api -X POST repos/o/r/pulls/3/requested_reviewers -f 'reviewers[]=sam'")).toEqual({
-			type: "request",
-			pr: "https://github.com/o/r/pull/3",
-			repo: null,
-		});
-		expect(reviewerCommand("gh api graphql -f query='mutation { requestReviews(input: {}) { clientMutationId } }'")).toEqual({
-			type: "api",
-		});
-		expect(reviewerCommand("gh api repos/o/r/pulls/3/requested_reviewers")).toBeUndefined();
 	});
 });
 

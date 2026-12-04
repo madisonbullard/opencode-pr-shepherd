@@ -68,11 +68,10 @@ describe("campaign routing", () => {
 	});
 });
 
-test("agent updates carry a sender, campaign and explicit non-approval warning", () => {
+test("agent updates carry a sender and campaign", () => {
 	const message = agentMessage(sessions[2], "socket", "Move it along");
 	expect(message.text).toContain("Document Center lead (doc)");
 	expect(message.text).toContain("campaign socket");
-	expect(message.text).toContain("Not from the user; not approval.");
 	expect(message.text.endsWith("Move it along")).toBe(true);
 	expect(message.metadata).toEqual({ source: "pr-shepherd", senderSessionID: "doc", campaignID: "socket", authority: "agent" });
 });

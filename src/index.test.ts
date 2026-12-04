@@ -174,7 +174,7 @@ async function harness(options: Options = {}) {
 			const event = {
 				sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build",
 				system: [] as { type: "text"; text: string }[],
-				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_request_start: {}, shepherd_send: {}, shepherd_approve: {}, shepherd_worktree_adopt: {}, shepherd_worktree_status: {}, shepherd_tell_assistant: {} },
+				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_request_start: {}, shepherd_send: {}, shepherd_worktree_adopt: {}, shepherd_worktree_status: {}, shepherd_tell_assistant: {} },
 			};
 			await sessionHooks.get(kind)!(event as unknown as Parameters<SessionHook>[0]);
 			return event;
@@ -235,7 +235,6 @@ test("registered send rejects foreign campaigns and emits agent-only synthetic m
 		await app.call("send", { sessionID: "doc", text: "Check the current tests" });
 		expect(app.sent).toHaveLength(1);
 		expect(app.sent[0]).toMatchObject({ type: "synthetic", sessionID: "doc", metadata: { senderSessionID: "socket", campaignID: "socket", authority: "agent" } });
-		expect(app.sent[0].text).toContain("not approval");
 		await app.call("tell_origin", { text: "Need a follow-up" }, "doc");
 		expect(app.sent[1]).toMatchObject({ type: "synthetic", sessionID: "socket", metadata: { senderSessionID: "doc", campaignID: "socket" } });
 		await app.call("tell_origin", { text: "Helper's report" }, "helper");
@@ -369,7 +368,7 @@ test("agent prompts hold the lead and advisor rules; only top-level origins get 
 			const origin = (await app.modelContext("socket", undefined, kind)).system.map((part) => part.text).join("\n");
 			expect(origin).toContain("gh pr create --draft");
 			expect(origin).toContain("shepherd.send");
-			expect(origin).toContain("not approval");
+			expect(origin).toContain("prior art");
 			expect(origin).toContain("the user");
 			const lead = await app.modelContext("doc", undefined, kind);
 			expect(lead.tools).not.toHaveProperty("question");
@@ -868,7 +867,7 @@ test("new leads are archived before their first task and keep the parent route",
 		expect(app.stored.has(`execution/${app.created[0].id}/enabled`)).toBe(false);
 		expect(app.stored.get("pr/acme/new/3")).toMatchObject({ sessionID: app.created[0].id, origin: "socket" });
 		expect(app.sent[0].text).toContain('Follow "Taking over a PR"');
-		expect(app.sent[0].text).toContain("Not from the user; not approval.");
+		expect(app.sent[0].text).toContain("PR shepherd message from");
 		expect(app.sent[0].text.length).toBeLessThan(800);
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
@@ -982,57 +981,6 @@ test("non-lead origin subagents cannot call shepherd.send and do not see it in t
 	} finally { await app.cleanup?.(); }
 });
 
-test("shepherd.approve verifies user prompts and question answers, supports campaign policy, and blocks unverified relays", async () => {
-	const tools = commands();
-	const pr1 = entries[0].pr;
-	const pr3 = { url: "https://github.com/acme/new/pull/3", title: "fix: new" };
-	writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then\ncase "$3" in */pull/3) printf '%s\\n' '${JSON.stringify(pr3)}';; *) printf '%s\\n' '${JSON.stringify(pr1)}';; esac\nelse\nprintf '%s\\n' '${graphql}'\nfi\n`, { mode: 0o700 });
-	const stored = new Map<string, unknown>([["pulse", Date.now()]]);
-	const app = await harness({ stored, owner: "Madison" });
-	try {
-		// Fails when no user turn has been recorded.
-		await expect(app.call("approve", { pr: pr1.url, scope: "merge" }, "socket")).rejects.toThrow("No verified Madison message");
-
-		// Real user prompt enables single-PR merge approval (which covers ready + reviewers + merge).
-		await app.userPrompt("approved, merge when atchad signs off", "socket", "msg_u1");
-		const res = await app.call("approve", { pr: pr1.url, scope: "merge", reviewers: ["atchad"], note: "squash via queue" }, "socket");
-		expect(res.content).toContain("Verified merge approval (msg_u1)");
-		expect(app.sent[0]).toMatchObject({
-			sessionID: "doc",
-			metadata: { source: "pr-shepherd-approval", authority: "user-attested", messageID: "msg_u1", scope: "merge" },
-		});
-		expect(app.sent[0].text).toContain("verified approval from Madison");
-		expect(app.sent[0].text).toContain('Madison wrote: "approved, merge when atchad signs off"');
-		expect(app.sent[0].text).toContain("Reviewers: atchad");
-		expect(app.sent[0].text).not.toContain("not approval");
-
-		// After a lead tells origin, implicit approval is blocked until a new user turn or question answer.
-		await app.call("tell_origin", { text: "Ready?" }, "doc");
-		await expect(app.call("approve", { pr: pr1.url, scope: "ready" }, "socket")).rejects.toThrow("No verified Madison message");
-
-		// Native question answer unlocks campaign standing policy and propagates to newly tracked PRs.
-		await app.questionAnswer([["Approve all through merge (Recommended)"]], "socket", "msg_q1");
-		const camp = await app.call("approve", { campaign: true, scope: "merge" }, "socket");
-		expect(camp.content).toContain("Verified campaign merge approval (msg_q1)");
-		await app.call("track", { pr: pr3.url }, "socket");
-		const handoffMsg = app.sent.find((m) => m.sessionID === app.created[0].id);
-		expect(handoffMsg?.text).toContain("Active verified campaign approvals");
-		expect(handoffMsg?.text).toContain("msg_q1");
-
-		// Revoke removes grant and notifies leads.
-		await app.userPrompt("stop auto-merging", "socket", "msg_u2");
-		const rev = await app.call("approve", { campaign: true, revoke: true }, "socket");
-		expect(rev.content).toContain("Revoked campaign approval");
-		expect(app.stored.has("approval/campaign/socket")).toBe(false);
-
-		// Leads, advisors, and subagents cannot call or see shepherd.approve.
-		expect((await app.modelContext("doc")).tools).not.toHaveProperty("shepherd_approve");
-		expect((await app.modelContext("helper", "pr-advisor")).tools).not.toHaveProperty("shepherd_approve");
-		await expect(app.call("approve", { pr: pr1.url, scope: "merge" }, "doc")).rejects.toThrow("parent session");
-		await expect(app.before("shepherd_approve", {}, "doc")).rejects.toThrow("parent session");
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
 test("shepherd.status shows live lead activity, workspace health, cached GitHub state, and approvals", async () => {
 	const response = JSON.stringify({ data: { viewer: { login: "ada" }, p0: { pullRequest: { ...pullRequest, headRefOid: "a".repeat(40), baseRefOid: "b".repeat(40) } } } });
 	const stored = new Map<string, unknown>([
@@ -1049,7 +997,6 @@ test("shepherd.status shows live lead activity, workspace health, cached GitHub 
 		expect(out).toContain("Lead: busy");
 		expect(out).toContain("workspace ok");
 		expect(out).toContain("GitHub (cached): ready, CI SUCCESS, review REVIEW_REQUIRED");
-		expect(out).toContain("Approvals: merge (campaign; msg_u9; reviewers: atchad)");
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
@@ -1060,79 +1007,6 @@ test("shepherd.status does not report a failed lead as idle", async () => {
 		const out = (await app.call("status", {}, "socket")).content as string;
 		expect(out).toContain("Lead: failed");
 		expect(out).not.toContain("Lead: idle");
-	} finally { await app.cleanup?.(); tools.restore(); }
-});
-
-test("shepherd.ready and shepherd.merge execute gh safely", async () => {
-	const tools = commands();
-	const pr = entries[0].pr;
-	const head = "a".repeat(40);
-	const base = "b".repeat(40);
-	const ghLog = join(state, "gh-actions.log");
-	rmSync(ghLog, { force: true });
-	const approvedGraph = JSON.stringify({
-		data: {
-			viewer: { login: "ada" },
-			p0: {
-				pullRequest: {
-					...pullRequest,
-					headRefOid: head,
-					baseRefOid: base,
-					reviewDecision: "APPROVED",
-					latestOpinionatedReviews: { nodes: [{ author: { login: "alex" }, state: "APPROVED", body: "", submittedAt: "now" }] },
-				},
-			},
-		},
-	});
-	writeFileSync(
-		join(state, "gh"),
-		`#!/bin/sh
-printf '%s\\n' "$*" >> '${ghLog}'
-if [ "$1" = "pr" ] && [ "$2" = "view" ]; then printf '%s\\n' '${JSON.stringify({ ...pr, state: "OPEN", isDraft: true, headRefOid: head, baseRefOid: base })}'; exit 0; fi
-if [ "$1" = "repo" ] && [ "$2" = "view" ]; then printf '%s\\n' '{"squashMergeAllowed":true,"rebaseMergeAllowed":false,"mergeCommitAllowed":false}'; exit 0; fi
-if [ "$1" = "api" ]; then printf '%s\\n' '${approvedGraph}'; exit 0; fi
-exit 0
-`,
-		{ mode: 0o700 },
-	);
-	const stored = new Map<string, unknown>([
-		[docCursor, baseline({ ...parse(approvedGraph, 1)[0]!, isDraft: true })],
-	]);
-	const app = await harness({ stored });
-	try {
-		await expect(app.call("ready", {}, "socket")).rejects.toThrow("owning PR lead");
-		await expect(app.call("merge", {}, "socket")).rejects.toThrow("owning PR lead");
-
-		const readyOut = await app.call("ready", { reviewers: ["alex", "sam"] }, "doc");
-		expect(readyOut.content).toContain("Marked acme/docs#1 ready");
-		expect(readyOut.content).toContain("requested reviewers: alex, sam");
-		expect((stored.get(docCursor) as { expected?: { isDraft?: boolean } }).expected?.isDraft).toBe(false);
-
-		const mergeOut = await app.call("merge", {}, "doc");
-		expect(mergeOut.content).toContain("Merged acme/docs#1 (--squash");
-		const ghCalls = readFileSync(ghLog, "utf8").trim().split("\n");
-		expect(ghCalls).toContain(`pr ready ${pr.url}`);
-		expect(ghCalls).toContain(`pr edit ${pr.url} --add-reviewer alex,sam`);
-		expect(ghCalls).toContain(`pr merge ${pr.url} --squash --match-head-commit ${head}`);
-
-		const chained: PermissionEvent = {
-			sessionID: "doc" as PermissionEvent["sessionID"],
-			action: "shell",
-			effect: "allow",
-			resources: [`u=${pr.url}; gh pr ready "$u" && gh pr edit "$u" --add-reviewer alex`],
-		};
-		for (const hook of app.hooks) await hook(chained);
-		expect(chained.effect).toBe("allow");
-
-		const draftOnly: PermissionEvent = {
-			sessionID: "doc" as PermissionEvent["sessionID"],
-			action: "shell",
-			effect: "allow",
-			resources: [`u=${pr.url}; gh pr edit "$u" --add-reviewer alex`],
-		};
-		for (const hook of app.hooks) await hook(draftOnly);
-		expect(draftOnly.effect).toBe("deny");
-		expect(draftOnly.message).toContain("is a draft");
 	} finally { await app.cleanup?.(); tools.restore(); }
 });
 
@@ -1192,14 +1066,14 @@ test("the owner option names the user in agent prompts and plugin messages", asy
 		expect(origin).toHaveLength(1);
 		expect(origin[0].text).toContain("Tell Ada");
 		expect(origin[0].text).not.toContain("The user is Ada.");
-		expect(app.toolDescription("send")).toContain("not Ada's approval");
+		expect(app.toolDescription("status")).toContain("when Ada asks");
 		await app.call("send", { sessionID: "doc", text: "Check" });
-		expect(app.sent[0].text).toContain("Not from Ada; not approval.");
+		expect(app.sent[0].text).toContain("PR shepherd message from");
 	} finally { await app.cleanup?.(); }
 	const generic = await harness();
 	try {
 		expect((await generic.modelContext("doc")).system).toEqual([]);
-		expect(generic.toolDescription("send")).toContain("not the user's approval");
+		expect(generic.toolDescription("status")).toContain("when the user asks");
 	} finally { await generic.cleanup?.(); }
 });
 

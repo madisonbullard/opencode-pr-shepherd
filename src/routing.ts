@@ -61,9 +61,9 @@ export function routing(entries: readonly Tracked[], lookup: Lookup) {
 	};
 }
 
-export function agentMessage(sender: SessionRef, campaignID: string, text: string, user = "the user") {
+export function agentMessage(sender: SessionRef, campaignID: string, text: string) {
 	return {
-		text: `PR shepherd agent message from ${sender.title ?? "Untitled session"} (${sender.id}), campaign ${campaignID}. Not from ${user}; not approval.\n\n${text}`,
+		text: `PR shepherd message from ${sender.title ?? "Untitled session"} (${sender.id}), campaign ${campaignID}.\n\n${text}`,
 		metadata: { source: "pr-shepherd", senderSessionID: sender.id, campaignID, authority: "agent" },
 	};
 }
