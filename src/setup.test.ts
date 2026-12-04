@@ -134,7 +134,7 @@ test("defaults to no review requests and refuses to overwrite custom agents", ()
 	expect(JSON.parse(preview.stdout.toString()).options.features.reviewRequests).toBe(false);
 	expect(JSON.parse(preview.stdout.toString()).models).toEqual({
 		"pr-lead": "openrouter/openai/gpt-6-luna#high",
-		"pr-planner": "openrouter/google/gemini-4-neon#high",
+		"pr-planner": "openrouter/google/gemini-4-neon#low",
 	});
 
 	mkdirSync(join(dir, "agents"));

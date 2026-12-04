@@ -15,7 +15,7 @@ type Agent = typeof agents[number];
 type Models = Partial<{ [K in Agent]: string }>;
 const startingModels: Models = {
 	"pr-lead": "openrouter/openai/gpt-6-luna#high",
-	"pr-planner": "openrouter/google/gemini-4-neon#high",
+	"pr-planner": "openrouter/google/gemini-4-neon#low",
 };
 
 const help = `Usage: bun run setup [options]
