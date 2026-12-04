@@ -1238,7 +1238,7 @@ export default Plugin.define({
 				return false;
 			}
 			const hours = Math.round((Date.now() - decision.state.since) / 3_600_000);
-			const outage = hours >= 1 ? ` Work stopped for about ${hours} hour${hours === 1 ? "" : "s"}, so GitHub events and parent messages from that time may be unhandled.` : "";
+			const outage = hours >= 1 ? ` Work has been stopped for at least ${hours} hour${hours === 1 ? "" : "s"}, so GitHub events and parent messages from that time may be unhandled.` : "";
 			const resume = subject === entry.sessionID
 				? "Read fresh PR state with gh and shepherd_work_status, then continue what the failed turn was doing."
 				: "Resume the planner with the subagent tool and the same sessionID, give it fresh facts, and follow its plan.";

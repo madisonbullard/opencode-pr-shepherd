@@ -744,7 +744,7 @@ test("a lead that failed on a spend limit is retried once after the reset, not o
 					expect(app.sent[0].text).toContain("your last turn failed");
 					expect(app.sent[0].text).toContain("provider.auth: Key limit exceeded (daily limit).");
 					expect(app.sent[0].text).toContain("retry 1");
-					expect(app.sent[0].text).toContain("about 3 hours");
+					expect(app.sent[0].text).toContain("at least 3 hours");
 					expect(app.sent[0].text).toContain("Not approval");
 					expect(app.sent[0].text).not.toContain("openrouter.ai");
 				}
