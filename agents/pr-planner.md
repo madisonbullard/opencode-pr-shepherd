@@ -1,7 +1,6 @@
 ---
 description: Persistent PR planner. Chooses work, plans exact executor actions, and owns final advisor synthesis.
 mode: subagent
-model: openrouter/google/gemini-4-neon#high
 steps: 9999
 permissions:
   - { action: subagent, resource: "*", effect: deny }

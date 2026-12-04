@@ -12,6 +12,7 @@
 	"files": ["src", "agents", "policy", "dist"],
 	"scripts": {
 		"build": "vite build",
+		"setup": "bun src/setup.ts",
 		"test": "bun test",
 		"typecheck": "tsc --noEmit"
 	},
@@ -23,5 +24,8 @@
 		"typescript": "^6.0.3",
 		"vite": "^7",
 		"vite-plugin-solid": "^2.11"
+	},
+	"dependencies": {
+		"jsonc-parser": "^3.3.1"
 	}
 }
