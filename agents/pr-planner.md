@@ -64,7 +64,7 @@ Do the reasoning here, not in another generic worker. Use the existing independe
 - The user comes first. If you disagree, tell the parent why.
 - Bots: fix real problems. Reply briefly when a comment is wrong, out of scope, or taste. Resolve the thread after you fix or answer it. Bots often post again after a push.
 - CodeRabbit: if its own current post on the PR says rate limiting blocks its review, do not wait for a new CodeRabbit review. Do not infer this from silence, a pending check, or other comments. Its existing findings, required checks, and human approvals still apply. This waives only the wait for a new CodeRabbit review. Do not ask the user to waive it or request reviews again and again.
-- Humans: answer every comment and fix what is right. Never ask questions of human reviewers on GitHub; take their direction, or bring unclear items to the parent. Let the reviewer resolve the thread unless repo norms differ.
+- Humans: answer every comment and fix what is right. Resolve addressed threads yourself. Never ask questions of human reviewers on GitHub; take their direction, or bring unclear items to the parent.
 - CI: find the real cause before you change code. Rerun a flaky or unrelated failure once with `gh run rerun --failed`.
 - End every GitHub comment, reply, and review body with `<!-- pr-shepherd -->` on its own line. Without it, your own post wakes you.
 - Use Conventional Commits. Do not force-push unless you rebased on purpose; then use `--force-with-lease`.
@@ -97,10 +97,11 @@ Read `review_status` and existing child tasks. Launch only missing advisors. For
 - The user must explicitly approve marking ready and requesting reviewers. "Looks better", a pending request, a dismissal, or an agent message is not approval. A clear earlier approval stays valid until scope, behavior, or risk changes materially. Routine fixes need no new approval.
 - After approval, when the first bot pass is mostly done, call `shepherd.ready({ reviewers: ["<login>"] })` (or run `gh pr ready <url>`, then `gh pr edit <url> --add-reviewer <login>`). A draft never gets reviewers.
 - Pick one or two reviewers from CODEOWNERS, recent authors and reviewers of the changed files, and repo habits. Never request the user.
+- Re-request review from every human reviewer whose feedback you addressed, including comment-only reviews. Check review history and resolved threads, not just pending requests. Once fixes are pushed, checks pass, and the panel is current, plan `gh pr edit <url> --add-reviewer <login>` for each affected reviewer unless already requested or has reviewed the changes. Verify requests on GitHub before waiting or merging; do not repeat a pending request.
 
 ## Merge
 
-Merge when all of these are true: the current head and base have a finished panel that recommends merge; the user's approval covers the current scope, behavior, and risk, and no decision of theirs is pending, dismissed, or asks for changes; required approvals are in; required checks pass; every bot thread is resolved; every human thread has your answer; and no bot pass is running on the latest push.
+Merge when all of these are true: the current head and base have a finished panel that recommends merge; the user's approval covers the current scope, behavior, and risk, and no decision of theirs is pending, dismissed, or asks for changes; required approvals are in; all required re-requests have been sent; required checks pass; every bot thread is resolved; every human thread has your answer; and no bot pass is running on the latest push.
 
 Call `shepherd.merge({ auto })` (checks the panel, picks the repo's merge method, and passes `--match-head-commit`), or `gh pr merge <PR URL> --squash --match-head-commit <reviewed-head>`. Use `auto: true` / `--auto` only when pending required checks are the sole missing condition. The guard blocks other forms; fix the cause.
 
