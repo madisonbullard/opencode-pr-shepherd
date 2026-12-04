@@ -688,7 +688,7 @@ export default Plugin.define({
 					}
 					// A held PR has no new event, so the normal quiet rule would keep it held forever.
 					const ask = decision
-						? `${user} wants this PR decided. Check the PR, then send your own parent one tell_origin decision question even if nothing changed: resume the work, keep holding it, or close it (only if the work is no longer needed or main already covers it, with evidence). Give the current state and your recommendation.`
+						? `${user} wants this PR decided. Check the PR, then send your own parent one tell_origin decision question even if nothing changed: resume the work, keep holding it, or close it (only if the work is no longer needed or main already covers it, with evidence). Give the current state and your recommendation. An earlier failed or rejected delivery does not cancel this request: plan the question again.`
 						: "Check the PR. Tell your own parent only about a new decision or material change.";
 					await ctx.session.synthetic({
 						id: `msg_shepherd_next_${context.messageID}_${sessionID}`,
