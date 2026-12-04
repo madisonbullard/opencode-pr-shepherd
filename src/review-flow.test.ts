@@ -451,14 +451,24 @@ test("the post tool computes the verdict, posts one review with inline comments,
 	expect(decodeState(app.stored.get(key(1)))).toEqual({ requestedAt: expect.any(Number), reviewed: sha("a") });
 });
 
-test("a clean review approves; unsure or small findings only comment", async () => {
+test("a clean review approves; minor findings and nits approve with inline comments", async () => {
 	const clean = await started();
 	await clean.execute(review(), "ses_1");
 	expect(clean.payloads[0]).toMatchObject({ event: "APPROVE" });
 	expect(clean.payloads[0]).not.toHaveProperty("comments");
 	const soft = await started();
-	await soft.execute(review([finding({ confidence: "unsure", severity: "minor" }), finding({ severity: "minor", line: 3 })]), "ses_1");
-	expect(soft.payloads[0].event).toBe("COMMENT");
+	const result = await soft.execute(review([
+		finding({ severity: "minor", body: "This test misses the second role." }),
+		finding({ confidence: "unsure", severity: "nit", line: 3, body: "Could this name be clearer?" }),
+	]), "ses_1");
+	expect(result.content).toContain("APPROVE");
+	expect(soft.payloads).toEqual([expect.objectContaining({
+		event: "APPROVE",
+		comments: [
+			expect.objectContaining({ path: "src/a.ts", line: 2, body: "This test misses the second role." }),
+			expect.objectContaining({ path: "src/a.ts", line: 3, body: "Nit: Could this name be clearer?" }),
+		],
+	})]);
 });
 
 test("a moved head refreshes the round in place and rejects the old submission", async () => {

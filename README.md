@@ -174,9 +174,9 @@ severity, confidence, title, body), a summary, and four scores from 1 to 10 with
 reasons. An `unsure` finding can be at most `minor`: the tool rejects an unsure
 `major` or `critical` finding. The agent sends no verdict. The tool computes it:
 
-- `REQUEST_CHANGES` only when at least one finding is `sure` and `major` or `critical`.
-- `COMMENT` when every finding is `unsure` or below `major`.
-- `APPROVE` when there are no findings.
+- `REQUEST_CHANGES` when at least one finding is `major` or `critical`.
+- `APPROVE` when all findings are `minor` or `nit`, or there are no findings. The
+  review includes any comments alongside the approval.
 
 Before it posts, the tool checks that the PR is open and the head is still the
 reviewed commit. If not, it refuses and the next pulse reviews again. It posts

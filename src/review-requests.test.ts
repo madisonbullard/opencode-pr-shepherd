@@ -107,7 +107,7 @@ test("the verdict follows the spec rules", () => {
 	expect(verdict([{ severity: "major", sure: true }])).toBe("REQUEST_CHANGES");
 	expect(verdict([{ severity: "critical", sure: true }, { severity: "nit", sure: true }])).toBe("REQUEST_CHANGES");
 	expect(verdict([{ severity: "critical", sure: false }])).toBe("COMMENT");
-	expect(verdict([{ severity: "minor", sure: true }, { severity: "nit", sure: true }])).toBe("COMMENT");
+	expect(verdict([{ severity: "minor", sure: true }, { severity: "nit", sure: false }])).toBe("APPROVE");
 	expect(verdict([{ severity: "major", sure: false }, { severity: "minor", sure: true }])).toBe("COMMENT");
 });
 

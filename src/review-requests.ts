@@ -159,7 +159,7 @@ export type Review = { findings: Finding[]; summary: string; scores: Scores };
 export type Verdict = "APPROVE" | "COMMENT" | "REQUEST_CHANGES";
 
 export function verdict(findings: readonly Pick<Finding, "severity" | "sure">[]): Verdict {
-	if (findings.length === 0) return "APPROVE";
+	if (findings.every((finding) => finding.severity === "minor" || finding.severity === "nit")) return "APPROVE";
 	return findings.some((finding) => finding.sure && (finding.severity === "major" || finding.severity === "critical")) ? "REQUEST_CHANGES" : "COMMENT";
 }
 
