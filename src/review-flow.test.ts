@@ -439,7 +439,7 @@ test("the post tool computes the verdict, posts one review with inline comments,
 	expect(readdirSync(join(app.home, "review-requests"))).toEqual([]);
 	expect(decodeState(app.stored.get(key(1)))).toMatchObject({ reviewed: sha("a"), running: { session: "ses_1" } });
 	const events = [...app.stored].filter(([name]) => name.startsWith("assistant/inbox/")).map(([, value]) => value);
-	expect(events).toEqual([expect.objectContaining({ source: "review-requests", kind: "review_posted", urgency: "urgent", repo: "acme/core", paths: ["src/a.ts", "src/b.ts"], body: expect.stringContaining("opencode://session/ses_1") })]);
+	expect(events).toEqual([expect.objectContaining({ source: "review-requests", kind: "review_posted", urgency: "urgent", repo: "acme/core", paths: ["src/a.ts", "src/b.ts"], body: expect.stringMatching(/^\*\*REQUEST CHANGES · 3 findings · \S+\*\*\nSession: ses_1\n- /) })]);
 	// A retry for the same head posts nothing more.
 	expect((await app.execute(review([finding()]), "ses_1")).content).toContain("already recorded");
 	expect(app.payloads).toHaveLength(1);

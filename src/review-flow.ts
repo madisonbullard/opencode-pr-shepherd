@@ -337,7 +337,13 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 				id: `review-${key.replaceAll("/", "-")}-${run.head.slice(0, 12)}`, source: "review-requests",
 				kind: newlyPosted ? "review_posted" : "review_finished", urgency: newlyPosted ? "urgent" : "digest",
 				title: `Reviewed ${label(run)}: ${rendered.event}${run.dryRun ? " (dry run)" : ""}`,
-				body: `${review.findings.length} finding${review.findings.length === 1 ? "" : "s"}. ${review.summary.slice(0, 450)}\nOpenCode thread: opencode://session/${sessionID}`,
+				body: [
+					`**${rendered.event.replace("REQUEST_CHANGES", "REQUEST CHANGES")} · ${review.findings.length} finding${review.findings.length === 1 ? "" : "s"} · ${run.url}**`,
+					`Session: ${sessionID}`,
+					...review.findings.slice(0, 5).map((finding) => `- ${finding.severity}: ${finding.title} (${finding.path}:${finding.line})`),
+					...(review.findings.length > 5 ? [`- and ${review.findings.length - 5} more`] : []),
+					`- ${review.summary.slice(0, 300)}`,
+				].join("\n"),
 				repo: `${run.owner}/${run.repo}`, pr: run.url, paths: changed.map((file) => file.filename),
 			}).catch((error) => deps.report("could not tell the assistant about a review", error));
 			return { content: result };
