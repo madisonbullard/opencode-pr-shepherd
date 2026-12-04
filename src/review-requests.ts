@@ -219,16 +219,12 @@ export function diffLines(patch: string): Set<number> {
 }
 
 export const MARKER = (head: string) => `<!-- pr-shepherd-review:${head} -->`;
-const FOOTER = "_Automated review by an AI agent. It can be wrong; please judge it yourself._";
+const FOOTER = "_AI-assisted review_";
 
 export type Comment = { path: string; line: number; side: "RIGHT"; body: string; start_line?: number; start_side?: "RIGHT" };
 export type Rendered = { event: Verdict; body: string; comments: Comment[] };
 
-const scorecard = (scores: Scores) => [
-	"**Scorecard** (1 to 10)",
-	"",
-	...SCORES.map((name) => `- ${name[0].toUpperCase()}${name.slice(1)}: ${scores[name].score}. ${scores[name].reason.replace(/\s+/g, " ")}`),
-].join("\n");
+const scoreLines = (scores: Scores) => SCORES.map((name) => `- ${name[0].toUpperCase()}${name.slice(1)}: ${scores[name].score}. ${scores[name].reason.replace(/\s+/g, " ")}`);
 
 export function renderReview(review: Review, head: string, diff: ReadonlyMap<string, ReadonlySet<number>>): Rendered {
 	const comments: Comment[] = [];
@@ -243,20 +239,20 @@ export function renderReview(review: Review, head: string, diff: ReadonlyMap<str
 		comments.push({
 			path: finding.path, line: finding.line, side: "RIGHT",
 			...(ranged ? { start_line: finding.start, start_side: "RIGHT" as const } : {}),
-			body: `${finding.severity === "nit" ? "Nit: " : ""}${finding.body}`,
+			body: finding.body,
 		});
 	}
 	const aside = outside.length
-		? ["", "Comments on lines this review cannot attach to the diff:", "", ...outside.map((finding) => `- \`${finding.path}:${finding.line}\` **${finding.title}**: ${finding.body.replace(/\s+/g, " ")}`)].join("\n")
+		? ["", "Couldn't attach these inline:", "", ...outside.map((finding) => `- \`${finding.path}:${finding.line}\` **${finding.title}**: ${finding.body.replace(/\s+/g, " ")}`)].join("\n")
 		: "";
 	return {
 		event: verdict(review.findings),
 		comments,
-		body: `${review.summary}\n${aside}\n\n${scorecard(review.scores)}\n\n${FOOTER}\n${MARKER(head)}`.replace(/\n{3,}/g, "\n\n"),
+		body: `${review.summary}\n${aside}\n\n${FOOTER}\n${MARKER(head)}`.replace(/\n{3,}/g, "\n\n"),
 	};
 }
 
-export function renderReport(run: Run, rendered: Rendered, sessionID?: string): string {
+export function renderReport(run: Run, rendered: Rendered, sessionID?: string, scores?: Scores): string {
 	return [
 		`# Review${run.dryRun ? " (dry run, nothing posted)" : ""}: ${label(run)}`,
 		"",
@@ -270,6 +266,7 @@ export function renderReport(run: Run, rendered: Rendered, sessionID?: string): 
 		"## Body",
 		"",
 		rendered.body,
+		...(scores ? ["", "## Scorecard", "", ...scoreLines(scores)] : []),
 		"",
 		`## Inline comments (${rendered.comments.length})`,
 		...rendered.comments.flatMap((comment) => ["", `### ${comment.path}:${comment.start_line ? `${comment.start_line}-` : ""}${comment.line}`, "", comment.body]),

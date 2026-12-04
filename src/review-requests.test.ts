@@ -152,17 +152,19 @@ test("diff lines are the new-side lines in a patch's hunks", () => {
 const diff = new Map([["src/a.ts", new Set([9, 10, 11])]]);
 const review = (findings: object[]): Review => parseReview(input(findings));
 
-test("the rendered review has the verdict, inline comments, the scorecard, one automated footer, and the head marker", () => {
+test("the rendered review has the verdict, inline comments without forced prefixes, one short AI footer, no scorecard, and the head marker", () => {
 	const rendered = renderReview(review([finding(), finding({ line: 99, title: "Far away", body: "Not in the diff." }), finding({ line: 11, start_line: 9, severity: "nit", confidence: "unsure", body: "Maybe rename?" }), finding({ path: "other.ts", line: 3, title: "Other file", body: "Also bad." })]), sha("a"), diff);
 	expect(rendered.event).toBe("REQUEST_CHANGES");
 	expect(rendered.comments).toEqual([
 		{ path: "src/a.ts", line: 10, side: "RIGHT", body: "This breaks the save." },
-		{ path: "src/a.ts", line: 11, side: "RIGHT", start_line: 9, start_side: "RIGHT", body: "Nit: Maybe rename?" },
+		{ path: "src/a.ts", line: 11, side: "RIGHT", start_line: 9, start_side: "RIGHT", body: "Maybe rename?" },
 	]);
+	expect(rendered.body).toContain("Couldn't attach these inline:");
 	expect(rendered.body).toContain("`src/a.ts:99` **Far away**: Not in the diff.");
 	expect(rendered.body).toContain("`other.ts:3` **Other file**: Also bad.");
-	for (const name of ["Completeness: 8. Reason.", "Correctness: 8.", "Robustness: 8.", "Simplicity: 8."]) expect(rendered.body).toContain(name);
-	expect(rendered.body.match(/Automated review/g)).toHaveLength(1);
+	expect(rendered.body).not.toContain("Scorecard");
+	expect(rendered.body).not.toContain("Completeness:");
+	expect(rendered.body.match(/_AI-assisted review_/g)).toHaveLength(1);
 	expect(rendered.body.trimEnd().endsWith(`<!-- pr-shepherd-review:${sha("a")} -->`)).toBe(true);
 	expect(rendered.body).not.toMatch(/\n{3,}/);
 });
@@ -175,11 +177,14 @@ test("a ranged comment drops its start when that line is outside the diff, and a
 	expect(clean.body).toContain("Looks fine.");
 });
 
-test("the report says it is a dry run and lists every inline comment", () => {
+test("the report says it is a dry run, includes the scorecard when given, and lists every inline comment", () => {
 	const run: Run = { ...candidate(7), dryRun: true };
-	const report = renderReport(run, renderReview(review([finding()]), run.head, diff));
+	const parsed = review([finding()]);
+	const report = renderReport(run, renderReview(parsed, run.head, diff), "ses_1", parsed.scores);
 	expect(report).toContain("dry run, nothing posted");
 	expect(report).toContain("Verdict: REQUEST_CHANGES");
+	expect(report).toContain("## Scorecard");
+	for (const name of ["Completeness: 8. Reason.", "Correctness: 8.", "Robustness: 8.", "Simplicity: 8."]) expect(report).toContain(name);
 	expect(report).toContain("### src/a.ts:10");
 	expect(report).toContain("Since: whole PR");
 });

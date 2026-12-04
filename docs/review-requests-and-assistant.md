@@ -67,10 +67,11 @@ stage's instructions cannot bend another's.
      touch, or callers that do not exist yet.
    Merge findings with the same root cause. Drop findings that a person or another
    bot already raised in an open thread on this PR.
-4. **Write.** One `pr-review-writer` child with no tools gets only the kept
-   findings and the voice rules. It writes each comment in one to three short
-   sentences. Sure findings are stated, unsure findings are asked as real
-   questions. It cannot drop, add, or change findings or severity.
+4. **Write.** One `pr-review-writer` child with no tools gets the kept findings
+   (possibly empty), the verdict direction, and the voice rules. It writes the
+   short review summary and each inline comment in natural teammate voice. Sure
+   findings are stated, unsure findings are asked as real questions. It cannot
+   drop, add, or change findings or severity.
 5. **Post.** The reviewer calls `shepherd.review_request_post`.
 
 ### Verdict rules (enforced by `shepherd.review_request_post`, not by the prompt)
@@ -81,9 +82,8 @@ stage's instructions cannot bend another's.
 - `APPROVE` when no finding is kept.
 - Before posting, the tool checks the PR head is still the reviewed SHA and the
   PR is still open. Otherwise it refuses, and the next pulse reviews again.
-- The review body ends with the scorecard (completeness, correctness, robustness,
-  simplicity: 1-10 with one-sentence reasons) and a one-line footer that says the
-  review is automated.
+- The GitHub review body ends with a short `_AI-assisted review_` footer. The
+  1-to-10 scorecard is kept in local dry-run reports only.
 - In `dryRun` mode the tool writes the full review (body, comments, verdict) to
   `~/.local/state/pr-shepherd/review-requests/<owner>-<repo>-<number>-<sha>.md`
   and posts nothing.

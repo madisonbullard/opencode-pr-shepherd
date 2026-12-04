@@ -434,7 +434,8 @@ test("the post tool computes the verdict, posts one review with inline comments,
 	expect(app.payloads).toHaveLength(1);
 	expect(app.payloads[0]).toMatchObject({ commit_id: sha("a"), event: "REQUEST_CHANGES", comments: [{ path: "src/a.ts", line: 2, body: "This breaks it." }] });
 	expect(app.payloads[0].body).toContain("Outside the diff.");
-	expect(app.payloads[0].body).toContain("Scorecard");
+	expect(app.payloads[0].body).not.toContain("Scorecard");
+	expect(app.payloads[0].body).toContain("_AI-assisted review_");
 	expect(readdirSync(join(app.home, "review-requests"))).toEqual([]);
 	expect(decodeState(app.stored.get(key(1)))).toMatchObject({ reviewed: sha("a"), running: { session: "ses_1" } });
 	const events = [...app.stored].filter(([name]) => name.startsWith("assistant/inbox/")).map(([, value]) => value);
@@ -466,7 +467,7 @@ test("a clean review approves; minor findings and nits approve with inline comme
 		event: "APPROVE",
 		comments: [
 			expect.objectContaining({ path: "src/a.ts", line: 2, body: "This test misses the second role." }),
-			expect.objectContaining({ path: "src/a.ts", line: 3, body: "Nit: Could this name be clearer?" }),
+			expect.objectContaining({ path: "src/a.ts", line: 3, body: "Could this name be clearer?" }),
 		],
 	})]);
 });
@@ -511,7 +512,9 @@ test("dry run writes the report, posts nothing, and still records the head and t
 	const result = await app.execute(review([finding()]), "ses_1");
 	const file = join(app.home, "review-requests", `acme-core-1-${sha("a")}.md`);
 	expect(result.content).toContain(file);
-	expect(readFileSync(file, "utf8")).toContain("Verdict: REQUEST_CHANGES");
+	const report = readFileSync(file, "utf8");
+	expect(report).toContain("Verdict: REQUEST_CHANGES");
+	expect(report).toContain("## Scorecard");
 	expect(app.payloads).toHaveLength(0);
 	expect(app.calls.some((call) => call.includes("--method POST"))).toBe(false);
 	expect(app.calls.some((call) => call.includes("/reviews"))).toBe(false);

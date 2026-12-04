@@ -60,11 +60,16 @@ do not pass your own opinions to a child.
    returns `stands`, `refuted`, or `downgrade` for each.
 3. **Ask gate.** You decide, using the list below. Do not keep a finding the
    skeptic refuted. Apply a downgrade as given.
-4. **Write.** Start one `pr-review-writer` child. Give it only the kept findings
-   (id, path, line, severity, confidence, title, what happens, fix idea). It has no
-   tools and gets the voice rules from the shepherd. It cannot drop, add, or
-   change findings or severity. Use its comment text unchanged. If it returns a
-   comment for an unknown id or changes a field, start it again once.
+4. **Write.** Always start one `pr-review-writer` child, even when no findings
+   are kept (so the review summary uses the same voice). Give it the kept
+   findings (`id`, `path`, `line`, `severity`, `confidence`, `title`, what
+   happens, fix idea — or an empty list), the verdict direction (`APPROVE`,
+   `COMMENT`, or `REQUEST_CHANGES`), and a brief note of what the review found
+   (for example, any open thread it deferred to, or that nothing needs
+   changing). It has no tools and gets the voice rules from the shepherd. It
+   cannot drop, add, or change findings or severity. Use its `summary` and
+   `comments` unchanged. If it returns an unknown id or changes a field, start
+   it again once.
 5. **Post.** Call `shepherd.review_request_post` once.
 
 ## Ask gate
@@ -118,12 +123,11 @@ Call `shepherd.review_request_post` with:
 - `findings`: the kept findings. Each has `path`, `line` (the line in the head
   version), optional `start_line`, `severity`, `confidence`, `title`, and `body`
   (the writer's text, unchanged).
-- `summary`: one to three plain sentences. Say what the PR does and the result. For
-  no findings, say so.
+- `summary`: the writer's summary, unchanged.
 - `scores`: completeness, correctness, robustness, and simplicity, each an
-  integer from 1 to 10 with a one-sentence reason. 10 means nothing to improve,
-  7 means good, 4 means real problems. Make the scores agree with the kept
-  findings.
+  integer from 1 to 10 with a one-sentence reason (recorded in dry-run reports,
+  not posted to GitHub). 10 means nothing to improve, 7 means good, 4 means real
+  problems. Make the scores agree with the kept findings.
 
 Do not set a verdict. The tool computes it from your findings. If the tool
 gives you a new revision, follow its instructions and review that revision in

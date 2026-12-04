@@ -303,7 +303,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 			if (run.dryRun) {
 				const file = reportPath(home, run);
 				mkdirSync(dirname(file), { recursive: true });
-				writeFileSync(file, renderReport(run, rendered, sessionID));
+				writeFileSync(file, renderReport(run, rendered, sessionID, review.scores));
 				result = `Dry run: wrote ${rendered.event} review with ${rendered.comments.length} inline comments to ${file}. Nothing was posted.`;
 			} else {
 				const existing: unknown = JSON.parse(await gh(["api", "--paginate", "--slurp", `repos/${run.owner}/${run.repo}/pulls/${run.number}/reviews`], 120_000));
@@ -365,7 +365,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 						required: ["path", "line", "severity", "confidence", "title", "body"], additionalProperties: false,
 					},
 				},
-				summary: { type: "string", description: "One to three plain sentences for the review body" },
+				summary: { type: "string", description: "The writer's short review summary, unchanged" },
 				scores: {
 					type: "object",
 					properties: Object.fromEntries(["completeness", "correctness", "robustness", "simplicity"].map((name) => [name, {
