@@ -156,6 +156,17 @@ test("Code Mode is only a static transport for the next exact tool call", async 
 	await expect(app.before("shepherd_ready", { reviewers: ["other"] })).rejects.toThrow();
 });
 
+test("a step saved with the dotted Code Mode tool ID runs through its nested call", async () => {
+	const app = await fixture();
+	await app.service.enable(entry);
+	await app.plan([{ ...step("shepherd.tell_origin", { text: "Resume, hold, or close?" }), call: "tools.shepherd.tell_origin" }]);
+	const { next } = await app.status();
+	await app.before("execute", { code: next.code });
+	await app.before("shepherd_tell_origin", { text: "Resume, hold, or close?" });
+	await expect(app.before("shepherd_tell_origin", { text: "Something else" })).rejects.toThrow();
+	for (const tool of ["shepherd.approve", "shepherd.work_plan", "shepherd.work_status"]) await expect(app.plan([step(tool)])).rejects.toThrow();
+});
+
 test("executor cannot issue its own panel plan or synthesis, or switch models", async () => {
 	const app = await fixture();
 	await app.service.enable(entry);

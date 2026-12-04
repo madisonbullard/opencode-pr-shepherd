@@ -67,14 +67,17 @@ function parseStep(value: unknown): Step {
 	for (const name of ["tool", "inputJSON", "expected", "stopWhen"] as const) {
 		if (typeof raw[name] !== "string" || !raw[name].trim() || raw[name].length > 24_000) throw new Error(`Invalid step ${name}`);
 	}
-	if (!/^[a-zA-Z][\w.-]*$/.test(raw.tool!) || prohibited(raw.tool!)) throw new Error("That action belongs to the planner or is not available to the executor");
+	// Nested Code Mode calls reach the hook as `shepherd_tell_origin`, never `shepherd.tell_origin`.
+	// Normalize before the prohibited check, so a dotted ID can neither bypass it nor become unrunnable.
+	const tool = raw.tool!.replaceAll(".", "_");
+	if (!/^[a-zA-Z][\w-]*$/.test(tool) || prohibited(tool)) throw new Error("That action belongs to the planner or is not available to the executor");
 	if (raw.call !== undefined && (typeof raw.call !== "string" || !/^tools(?:\.[a-zA-Z][a-zA-Z0-9_]*)+$/.test(raw.call) || raw.call.includes("__"))) throw new Error("Use a static Code Mode tool path, not code");
 	const input: unknown = JSON.parse(raw.inputJSON!);
-	if (raw.tool === "subagent") {
+	if (tool === "subagent") {
 		const task: { agent?: unknown; model?: unknown; sessionID?: unknown } = typeof input === "object" && input !== null ? input : {};
 		if (task.agent !== "pr-advisor" || task.model !== undefined) throw new Error("The executor launches only the configured independent advisors; the persistent planner owns other reasoning");
 	}
-	return { tool: raw.tool!, inputJSON: canonical(input), expected: raw.expected!, stopWhen: raw.stopWhen!, ...(raw.call ? { call: raw.call } : {}) };
+	return { tool, inputJSON: canonical(input), expected: raw.expected!, stopWhen: raw.stopWhen!, ...(raw.call ? { call: raw.call } : {}) };
 }
 function parsePlan(value: unknown): Plan | undefined {
 	if (value === undefined) return;
@@ -263,7 +266,7 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 		});
 	});
 	return {
-		enabled, enable, assertPlanner,
+		enabled, enable, assertPlanner, planner: bound,
 		async invalidate(entry: Tracked) {
 			if (await enabled(entry)) await serial(lock(entry), async () => { await ctx.storage.set(`${prefix(entry)}/event`, randomUUID()); });
 		},

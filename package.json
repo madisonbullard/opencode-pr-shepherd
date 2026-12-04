@@ -6,17 +6,22 @@
 	"type": "module",
 	"private": true,
 	"exports": {
-		".": "./src/index.ts"
+		".": "./src/index.ts",
+		"./gui-experimental": "./dist/gui-experimental.cjs"
 	},
-	"files": ["src", "agents"],
+	"files": ["src", "agents", "policy", "dist"],
 	"scripts": {
+		"build": "vite build",
 		"test": "bun test",
 		"typecheck": "tsc --noEmit"
 	},
 	"devDependencies": {
-		"@opencode/plugin": "2.0.29",
+		"@opencode/plugin": "2.4.4",
 		"@types/bun": "latest",
 		"@types/node": "latest",
-		"typescript": "^6.0.3"
+		"solid-js": "^1.9",
+		"typescript": "^6.0.3",
+		"vite": "^7",
+		"vite-plugin-solid": "^2.11"
 	}
 }
