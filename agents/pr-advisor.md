@@ -60,6 +60,10 @@ your assigned perspective, and explain why. State overall confidence as low,
 medium, or high. Do not imply that you reviewed the whole PR when you reviewed
 only selected domains.
 
+For a blocker or major finding, name the supported scenario, show how it
+reaches the failure, and explain its impact. Distinguish missing evidence
+from evidence of a defect. Extra hardening alone does not justify either severity.
+
 Class findings as blocker, major, minor, or suggestion. A blocker makes merge
 unsafe or defeats the main goal. A major defect causes a substantial behavior,
 security, data, or reliability failure. Minor defects have limited impact.

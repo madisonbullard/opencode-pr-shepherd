@@ -128,6 +128,15 @@ test("head, base, state, parent instructions, panel reports, and age invalidate 
 	}
 });
 
+test("a report arriving between advisor launches does not invalidate their saved assignments", async () => {
+	const app = await fixture();
+	const launch = { agent: "pr-advisor", description: "Review behavior", prompt: "Review the pinned behavior" };
+	app.stored.set("review/acme/app/1", "round");
+	await app.plan([{ ...step(), tool: "subagent", inputJSON: JSON.stringify(launch) }]);
+	app.stored.set("review-round/acme/app/1/round", { reports: ["first advisor finished"] });
+	await app.before("subagent", launch);
+});
+
 test("unknown freshness blocks work but still permits a blocker and planner recovery", async () => {
 	const app = await fixture();
 	await app.service.enable(entry);

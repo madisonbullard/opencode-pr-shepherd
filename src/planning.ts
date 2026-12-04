@@ -156,16 +156,18 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 		});
 		return entry;
 	}
-	async function stamp(entry: Tracked, signal: AbortSignal) {
+	async function stamp(entry: Tracked, signal: AbortSignal, steps: readonly Step[]) {
 		const session = await ctx.session.get({ sessionID: entry.sessionID });
 		const round = await ctx.storage.get(`review/${key(entry.pr)}`);
+		// A sibling's report cannot change the assignments in a launch-only batch.
+		const launchesOnly = steps.length > 0 && steps.every((step) => step.tool === "subagent");
 		const facts = await Promise.all([
 			io.revision(entry, session.location.directory, signal),
 			ctx.storage.get(`${prefix(entry)}/event`),
 			ctx.storage.get(`user-turn-latest/${entry.origin ?? entry.sessionID}`),
 			ctx.storage.get(`approval/pr/${key(entry.pr)}`),
 			ctx.storage.get(`approval/campaign/${entry.origin ?? entry.sessionID}`),
-			typeof round === "string" ? ctx.storage.get(`review-round/${key(entry.pr)}/${round}`) : undefined,
+			launchesOnly ? round : typeof round === "string" ? ctx.storage.get(`review-round/${key(entry.pr)}/${round}`) : undefined,
 			ctx.storage.get(`review-recovery/${key(entry.pr)}`),
 		]);
 		return { cwd: session.location.directory, hash: createHash("sha256").update(canonical(facts)).digest("hex") };
@@ -176,7 +178,7 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 		if (plan.stopped) throw new Error(`Work plan stopped: ${plan.stopped}`);
 		if (plan.expiresAt <= Date.now()) throw new Error("Work plan expired; ask the planner");
 		if (plan.inFlight) throw new Error("A step is in flight or has no receipt; ask the planner before retrying");
-		const fresh = await stamp(entry, signal);
+		const fresh = await stamp(entry, signal, plan.steps);
 		if (fresh.hash !== plan.stamp || fresh.cwd !== plan.cwd) throw new Error("Work plan is stale; ask the planner for a fresh plan");
 		if (!allowComplete && plan.next >= plan.steps.length) throw new Error("Work plan complete; ask the planner for the next decision");
 		return plan;
@@ -235,7 +237,7 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 				const goal = raw.goal.trim();
 				const steps = raw.steps.map(parseStep);
 				return serial(lock(entry), async () => {
-					const state = await stamp(entry, context.signal);
+					const state = await stamp(entry, context.signal, steps);
 					const id = createHash("sha256").update(`${entry.sessionID}/${context.messageID}/${context.id}`).digest("hex");
 					const previous = await load(entry);
 					if (previous?.id === id) {
