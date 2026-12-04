@@ -25,6 +25,10 @@ async function fixture() {
 	let revision = { state: "OPEN", head: "a".repeat(40), base: "b".repeat(40) };
 	let unavailable = false;
 	let lookupFailure = false;
+	let workspaceFailure: string | undefined;
+	let moveFailure: string | undefined;
+	let queuedDirectory: string | undefined;
+	const moves: string[] = [];
 	const active = new Set<string>();
 	const ctx = {
 		storage: {
@@ -36,22 +40,34 @@ async function fixture() {
 			const session = sessions.find((item) => item.id === sessionID);
 			if (!session) throw Object.assign(new Error("not found"), { _tag: "Session.NotFoundError" });
 			return session;
+		}, async move({ sessionID, directory }: { sessionID: string; directory: string }) {
+			expect(sessionID).toBe("lead");
+			moves.push(directory);
+			if (moveFailure) throw new Error(moveFailure);
+			queuedDirectory = directory;
 		} },
 		tool: { async transform(fn: (editor: Pick<Editor, "add">) => void) { fn({ add(tool) { tools.set(tool.name, tool); } }); } },
 	};
 	const reload = () => planning(ctx as unknown as Plugin.Context, async (id) => id === "foreign" ? undefined : entry, {
 		async revision() { if (unavailable) throw new Error("GitHub offline"); return revision; },
 		async active() { return [...active]; },
+		async verifyWorktree(_entry: Tracked, directory: string) {
+			if (workspaceFailure) throw new Error(workspaceFailure);
+			return { directory, gitDir: "/git/worktrees/app" };
+		},
 	});
 	const service = await reload();
-	const call = (tool: string, input: object, sessionID = "lead", id = "call") =>
+	const call = (tool: string, input: object, sessionID = "lead", id = "action") =>
 		tools.get(tool)!.execute(input, { sessionID, id, messageID: "message", signal: AbortSignal.timeout(1000) } as Parameters<Tool["execute"]>[1]);
 	const before = (tool: string, input: unknown, sessionID = "lead", id = "action") =>
 		service.before({ tool, input, sessionID, id, messageID: "message" });
 	const after = (tool: string, input: unknown, exit = 0, id = "action") =>
 		service.after({ tool, input, sessionID: "lead", id, messageID: "message", status: "completed", result: { content: "Test result", metadata: { exit } } });
 	return {
-		service, stored, call, before, after, active, sessions, reload,
+		service, stored, call, before, after, active, sessions, reload, moves,
+		failWorkspace(reason: string) { workspaceFailure = reason; },
+		failMove(reason: string) { moveFailure = reason; },
+		finishMove() { sessions[0].location.directory = queuedDirectory!; },
 		setRevision(value: typeof revision) { revision = value; },
 		offline() { unavailable = true; },
 		failPlannerLookup() { lookupFailure = true; },
@@ -59,6 +75,81 @@ async function fixture() {
 		status: async () => JSON.parse((await call("work_status", {})).content as string),
 	};
 }
+
+test("a planned native move binds the workspace, then status restores it without reviving an old plan", async () => {
+	const app = await fixture();
+	const input = { directory: "/worktrees/app" };
+	await app.plan([step("shepherd_worktree_adopt", input)]);
+	await app.before("shepherd_worktree_adopt", input);
+	await app.call("worktree_adopt", input);
+	await app.after("shepherd_worktree_adopt", input);
+	expect((await app.status()).workspace.state).toBe("pending");
+	expect(app.moves).toEqual([input.directory]);
+	app.finishMove();
+	expect((await app.status()).workspace.state).toBe("recovered");
+	await app.plan([step()], "after-adopt");
+	app.sessions[0].location.directory = "/wrong-repo";
+	expect((await app.status()).next).toBeNull();
+	expect(app.moves).toEqual([input.directory, input.directory]);
+	expect((await app.status()).workspace.state).toBe("pending");
+	app.finishMove();
+	expect((await app.status()).next).toBeNull();
+	await expect(app.before("shell", { command: "bun test" })).rejects.toThrow("stale");
+	await app.plan([step()], "replanned");
+	await app.before("shell", { command: "bun test" });
+});
+
+test("only the owning lead can adopt as the final native action", async () => {
+	const app = await fixture();
+	const input = { directory: "/worktrees/app" };
+	const adopt = step("shepherd_worktree_adopt", input);
+	await app.service.enable(entry);
+	await expect(app.call("worktree_adopt", input, "planner")).rejects.toThrow("owning lead");
+	await expect(app.call("worktree_adopt", input)).rejects.toThrow("exact planned action");
+	await expect(app.plan([adopt, step()])).rejects.toThrow("final native action");
+	await expect(app.plan([{ ...adopt, call: "tools.opencode.session.move" }])).rejects.toThrow("final native action");
+	expect(app.moves).toHaveLength(0);
+});
+
+test("a lost action receipt prevents workspace recovery", async () => {
+	const app = await fixture();
+	const input = { directory: "/worktrees/app" };
+	await app.plan([step("shepherd_worktree_adopt", input)]);
+	await app.before("shepherd_worktree_adopt", input);
+	await app.call("worktree_adopt", input);
+	await app.after("shepherd_worktree_adopt", input);
+	app.finishMove();
+	await app.status();
+	await app.plan([step()], "after-adopt");
+	await app.before("shell", { command: "bun test" });
+	app.sessions[0].location.directory = "/wrong-repo";
+	const status = await app.status();
+	expect(status.problem).toContain("still has no receipt");
+	expect(status.next).toBeNull();
+	expect(app.moves).toEqual([input.directory]);
+});
+
+test.each(["wrong repository", "changed PR head", "active writer", "dirty worktree", "permission denied"])("workspace recovery stops without retrying: %s", async (reason) => {
+	const app = await fixture();
+	const input = { directory: "/worktrees/app" };
+	await app.plan([step("shepherd_worktree_adopt", input)]);
+	await app.before("shepherd_worktree_adopt", input);
+	await app.call("worktree_adopt", input);
+	await app.after("shepherd_worktree_adopt", input);
+	app.finishMove();
+	await app.status();
+	await app.plan([step()], "after-adopt");
+	app.sessions[0].location.directory = "/wrong-repo";
+	if (reason === "permission denied") app.failMove(reason);
+	else app.failWorkspace(reason);
+	for (let i = 0; i < 2; i++) {
+		const status = await app.status();
+		expect(status.workspace.state).toBe("blocked");
+		expect(status.problem).toContain(reason);
+		expect(status.next).toBeNull();
+	}
+	expect(app.moves).toHaveLength(reason === "permission denied" ? 2 : 1);
+});
 
 test("only the direct, persistent planner can issue work", async () => {
 	const app = await fixture();

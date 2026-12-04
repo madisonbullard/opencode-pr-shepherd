@@ -44,7 +44,8 @@ import { serial } from "./lock";
 import { baseline, decodeCursor, digest, mergeCommand, mergeProblems, prTarget, readyCommand, reviewerCommand, step, type Cursor } from "./pulse";
 import { agentMessage, directSessionWrite, inboxCommand, INBOX_BLOCKED, routing } from "./routing";
 import { reviews } from "./reviews";
-import { planning, planningRevision } from "./planning";
+import { leadWorkspace, planning, planningRevision } from "./planning";
+import { verifyWorktree } from "./workspace";
 
 // The pulse runs only in the plugin instance of this folder. OpenCode keeps one instance for
 // each folder, so this instance is the only poller and the only writer of cursors.
@@ -237,6 +238,12 @@ export default Plugin.define({
 		const execution = await planning(ctx, ownedFor, {
 			revision: planningRevision,
 			async active() { return Object.keys(await activeSessions()); },
+			async verifyWorktree(entry, directory, head, signal) {
+				return verifyWorktree(entry.pr, directory, head, async () => {
+					const ids = Object.keys(await readActiveSessions(signal)).filter((id) => id !== entry.sessionID);
+					return Promise.all(ids.map(async (sessionID) => (await ctx.session.get({ sessionID })).location.directory));
+				}, signal);
+			},
 		});
 		const panel = await reviews(ctx, ownedFor, undefined, {
 			enabled: execution.enabled,
@@ -779,11 +786,12 @@ export default Plugin.define({
 					};
 					const entries = await Promise.all(
 						(await route.visible(context.sessionID, all)).filter((entry) => active.has(entry.sessionID)).map(async (entry) => {
-							const [origin, leadSession, cursorRaw, grants] = await Promise.all([
+							const [origin, leadSession, cursorRaw, grants, workspace] = await Promise.all([
 								ctx.session.get({ sessionID: entry.origin ?? entry.sessionID }).catch(() => undefined),
 								ctx.session.get({ sessionID: entry.sessionID }).catch(() => undefined),
 								ctx.storage.get(`cursor/${key(entry.pr)}`),
 								grantsFor(entry, await route.campaign(entry.sessionID).catch(() => entry.origin ?? entry.sessionID)),
+								leadWorkspace(ctx, entry),
 							]);
 							const leadDir = leadSession?.location.directory;
 							const dirOk = leadDir ? Boolean(statSync(leadDir, { throwIfNoEntry: false })?.isDirectory()) : false;
@@ -809,6 +817,12 @@ export default Plugin.define({
 							const panelSummary = await panel.summary(entry, dirOk && leadDir ? { active: liveActive, cwd: leadDir, signal: context.signal } : undefined);
 							const detail = [
 								`Lead: ${leadState}; workspace ${dirOk ? "ok" : `MISSING (${leadDir ?? "unknown"})`}.`,
+								...(workspace ? [
+									workspace.problem ? `Workspace recovery blocked: ${workspace.problem}.`
+										: workspace.state === "pending" ? `Workspace move pending to ${workspace.directory}.`
+										: leadDir === workspace.directory ? `Recorded worktree verified: ${workspace.directory}.`
+										: `Lead is outside its recorded worktree (${workspace.directory}).`,
+								] : []),
 								...(ghParts.length ? [`GitHub (cached): ${ghParts.join(", ")}.`] : []),
 								`Approvals: ${summarizeGrants(grants)}.`,
 								panelSummary,
@@ -1116,14 +1130,17 @@ export default Plugin.define({
 
 		const gone = (sessionID: string) => ctx.session.get({ sessionID }).then(() => false, missing);
 		let activity: Promise<{ [sessionID: string]: { type: string } }> | undefined;
-		function activeSessions() {
+		function readActiveSessions(signal: AbortSignal) {
 			// This installed plugin SDK does not expose session.active. Use the authenticated API.
-			return activity ??= run("opencode", ["api", "get", "/api/session/active"], HOME, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]))
+			return run("opencode", ["api", "get", "/api/session/active"], HOME, AbortSignal.any([signal, AbortSignal.timeout(30_000)]))
 				.then((output) => {
 					const result: { data?: { [sessionID: string]: { type: string } } } = JSON.parse(output);
 					if (!result.data) throw new Error("OpenCode returned no session activity data");
 					return result.data;
 				});
+		}
+		function activeSessions() {
+			return activity ??= readActiveSessions(controller.signal);
 		}
 
 		async function poll(entries: readonly Tracked[]) {
