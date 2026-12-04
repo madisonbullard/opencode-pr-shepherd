@@ -31,11 +31,9 @@ import { ASSISTANT, AUTOMATED } from "./assistant";
 import { emitAssistantEvent } from "./assistant-events";
 import { parseTell, tellSource, TELL_ASSISTANT_DESCRIPTION, TELL_ASSISTANT_INPUT } from "./assistant-tool";
 import { wireAssistant } from "./assistant-wire";
-import { leadWorkspace, registerLeadWorkspace } from "./lead-workspace";
 import { decideRetry, decodeRetry, idlePath, parseProviderFailure, shortError } from "./provider-retry";
 import { reviewRequests } from "./review-flow";
 import { settings } from "./settings";
-import { verifyWorktree } from "./workspace";
 
 // The pulse runs only in the plugin instance of this folder. OpenCode keeps one instance for
 // each folder, so this instance is the only poller and the only writer of cursors.
@@ -189,12 +187,6 @@ export default Plugin.define({
 		async function ownedFor(sessionID: string): Promise<Tracked | undefined> {
 			return await trackedFor(sessionID) ?? decodeTracked(await ctx.storage.get(`route/${await root(sessionID)}`));
 		}
-
-		if (leads) await registerLeadWorkspace(ctx, ownedFor, (entry, directory, head, signal) =>
-			verifyWorktree(entry.pr, directory, head, async () => {
-				const ids = Object.keys(await readActiveSessions(signal)).filter((id) => id !== entry.sessionID);
-				return Promise.all(ids.map(async (sessionID) => (await ctx.session.get({ sessionID })).location.directory));
-			}, signal));
 
 		async function routes() {
 			const active = await tracked();
@@ -546,11 +538,10 @@ export default Plugin.define({
 					};
 					const entries = await Promise.all(
 						(await route.visible(context.sessionID, all)).filter((entry) => active.has(entry.sessionID)).map(async (entry) => {
-							const [origin, leadSession, cursorRaw, workspace] = await Promise.all([
+							const [origin, leadSession, cursorRaw] = await Promise.all([
 								ctx.session.get({ sessionID: entry.origin ?? entry.sessionID }).catch(() => undefined),
 								ctx.session.get({ sessionID: entry.sessionID }).catch(() => undefined),
 								ctx.storage.get(`cursor/${key(entry.pr)}`),
-								leadWorkspace(ctx, entry),
 							]);
 							const leadDir = leadSession?.location.directory;
 							const dirOk = leadDir ? Boolean(statSync(leadDir, { throwIfNoEntry: false })?.isDirectory()) : false;
@@ -577,12 +568,6 @@ export default Plugin.define({
 							}
 							const detail = [
 								`Lead: ${leadState}; workspace ${dirOk ? "ok" : `MISSING (${leadDir ?? "unknown"})`}.`,
-								...(workspace ? [
-									workspace.problem ? `Workspace recovery blocked: ${workspace.problem}.`
-										: workspace.state === "pending" ? `Workspace move pending to ${workspace.directory}.`
-										: leadDir === workspace.directory ? `Recorded worktree verified: ${workspace.directory}.`
-										: `Lead is outside its recorded worktree (${workspace.directory}).`,
-								] : []),
 								...(ghParts.length ? [`GitHub (cached): ${ghParts.join(", ")}.`] : []),
 							].join(" ");
 							return { ...entry, originTitle: origin?.title, detail };
@@ -705,10 +690,6 @@ export default Plugin.define({
 				for (const name of ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"]) delete event.tools[name];
 			}
 			const owned = await ownedFor(event.sessionID);
-			if (!owned || owned.sessionID !== event.sessionID || event.agent !== LEAD) {
-				delete event.tools.shepherd_worktree_adopt;
-				delete event.tools.shepherd_worktree_status;
-			}
 			if (event.agent !== LEAD && !owned) {
 				if (event.agent === ADVISOR) return;
 				const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined);

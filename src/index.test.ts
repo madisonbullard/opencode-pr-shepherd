@@ -174,7 +174,7 @@ async function harness(options: Options = {}) {
 			const event = {
 				sessionID, agent: agent ?? sessions.find((session) => session.id === sessionID)?.agent ?? "build",
 				system: [] as { type: "text"; text: string }[],
-				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_request_start: {}, shepherd_send: {}, shepherd_worktree_adopt: {}, shepherd_worktree_status: {}, shepherd_tell_assistant: {} },
+				tools: { plannotator_inbox: {}, plannotator: {}, shell: {}, execute: {}, question: {}, shepherd_review_request_start: {}, shepherd_send: {}, shepherd_tell_assistant: {} },
 			};
 			await sessionHooks.get(kind)!(event as unknown as Parameters<SessionHook>[0]);
 			return event;
@@ -398,8 +398,7 @@ test("existing leads with saved execution state can plan and act directly", asyn
 	const stored = new Map<string, unknown>([["execution/doc/enabled", true], ["execution/doc/plan", { inFlight: { id: "old" } }]]);
 	const app = await harness({ stored });
 	try {
-		const lead = await app.modelContext("doc");
-		expect(lead.tools).toHaveProperty("shepherd_worktree_status");
+		await app.modelContext("doc");
 		await app.before("shell", { command: "git status --short" }, "doc");
 		await app.before("patch", {}, "doc");
 		expect(app.toolDescription("work_plan")).toBeUndefined();

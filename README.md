@@ -238,20 +238,12 @@ passes them along. If the folder has no rules of one kind, or no folder is set,
 the short neutral rules in `policy/defaults/` apply. Keep private rules out of
 this repository.
 
-## Lead models and worktrees
+## Lead models
 
 Setup suggests **GPT-6 Luna, high reasoning** for new installations. Global
 and project model settings can override it. New leads select the configured
 lead model instead of inheriting the origin's model. Existing lead sessions
-keep their selected model and advisor reports.
-
-The lead calls `shepherd_worktree_adopt` to verify and adopt a clean linked
-worktree at the open PR head. The tool checks the repository and other active
-sessions before requesting the move. After the move boundary the lead calls
-`shepherd_worktree_status` to confirm its directory. That tool can also return
-a misplaced lead to its recorded worktree after repeating the checks. Pending
-or blocked moves appear in `shepherd.status`. Worktrees that were never adopted
-are not inferred.
+keep their selected model.
 
 Use an absolute local package path. A `~` package spec can enter the npm cache
 instead of loading as a local plugin, which can leave old code active.
@@ -394,198 +386,26 @@ findings, required checks, human approvals, and other bots' active reviews
 still apply. A skipped review is not a passing review. If review later resumes,
 the lead handles it normally. It does not poll for a reset or ask for a waiver.
 
-## Independent advisor panels
+## Independent review
 
-Every tracked PR needs a panel before its first review brief, ready transition,
-human reviewer request, or merge. The lead chooses the domains and splits them across fresh `pr-advisor` subagents. There are no fixed reviewer roles.
-The normal starting point is **3–5 independent advisors**, each with a focused
-bundle of related domains. Do not default to two generalists dividing the
-whole catalog, or create one advisor per topic. Split broad or unrelated
-bundles. Add advisors for wider scope, high risk, or a useful second view of
-a critical contract.
+Before asking the user to mark a PR ready (or after a major rewrite), the lead
+defaults to launching 1 fresh `pr-advisor` subagent on the PR diff with a
+neutral brief (goal, constraints, and exact head/base). The advisor checks
+**simplicity and prior art first**—what existing code in the repository can be
+reused and what can be deleted—along with real defects within scope.
 
-Two advisors remain valid for a small, low-risk change when two distinct views
-are enough. The lead chooses the count and grouping and records a short reason
-for exceptions in the optional plan `rationale`. This is guidance, not a new
-approval step or headcount gate. Existing two-advisor rounds stay valid; do not
-restart a panel only to change its size. Roles are not fixed, and domains can
-overlap when a second view is useful.
+The lead adds a second focused `pr-advisor` only for a distinct high-risk
+surface (such as rollout/deploy timing, auth/data integrity, or a cross-service
+contract). It skips review only for mechanical, low-risk changes with obvious
+precedent (such as typos or simple reverts) and records a one-sentence reason
+in its session. Review-fix loops are capped at 2 passes; if major issues remain,
+the lead stops looping and brings the tradeoff to the parent.
 
-The workflow is:
-
-1. `shepherd.review_domains` returns the canonical 27-domain catalog and score
-   meanings. All 11 baseline domains need review: requirements, correctness,
-   compatibility, prior art, simplicity, consistency, security, failure
-   recovery, tests, evidence, and scope. The security and recovery baseline
-   includes a risk check; select deeper related domains when it finds risk.
-2. The lead calls `shepherd.review_plan` with a neutral requirements brief,
-   advisor IDs, domain lists, and focus. It must assign or give an exclusion
-   reason for every non-baseline domain. A domain with missing evidence is
-   not "not applicable." The tool pins the round to GitHub's full head and base
-   commit IDs and returns one independent prompt per advisor.
-3. The lead launches one fresh `pr-advisor` subagent per prompt. Advisors must
-   be direct children of that lead, created after the round, and not forks.
-   The exact returned prompt must be the initial task, not a placeholder or a
-   later relay. For recovery, `shepherd.review_assignment` takes the advisor's
-   `planID` and `advisorID` and returns only its own assignment and full prompt.
-   It records the session's assignment binding, but changes no PR or report.
-   It needs no GitHub access. Submission saves locally checked evidence; the
-   lead and action gates still check current revision freshness.
-   Advisors must not call lead-only `review_status`.
-   They do not see the lead's verdict or other reports. The lead must not edit
-   the workspace while they run.
-4. Each advisor calls `shepherd.review_submit` itself. It submits explicit
-   assessments for exactly its assigned domains, evidence, findings, all five
-   scores with reasons, confidence, and limitations. The tool verifies a clean
-   tracked checkout at the pinned head with the base commit present. Advisors
-   must also inspect relevant untracked files. A local file that is absent
-   from the PR is not evidence that the PR includes it.
-5. `shepherd.review_status` returns versioned JSON text, including full saved
-   reports and prompts for missing assignments. Parse once with `JSON.parse`;
-   do not recover data by splitting Markdown. Advisors cannot read these reports.
-6. The lead validates findings and fixes real defects with red-green tests.
-   Any head or base commit change requires a new round and fresh advisors.
-   This deliberately uses full new rounds, not automatic carry-forward of
-   apparently unaffected reports. A failed advisor can be replaced in a new
-   round. Old rounds remain saved.
-7. The lead calls `shepherd.review_finish` with the final scorecard, confidence,
-   recommendation (`merge`, `revise`, or `abstain`), summary, disagreements,
-   and finding decisions. For a merge recommendation, every advisor must have
-   reported, every selected domain must have been assessed, and all five final
-   scores must be numeric. Every finding needs an evidence-backed dismissal
-   or deferral. Only minor defects and suggestions can be deferred. A code fix
-   needs a new round, not a "fixed" label on an old report. A revise or abstain
-   outcome can retain missing evidence and unresolved findings, but cannot
-   pass the action gate.
-8. `review_finish` returns a parent brief with the PR-title link, reviewed
-   revision, advisor and final scores, confidence, findings, dissent, and
-   limitations. Detailed evidence stays in `review_status`. The lead includes
-   the brief in the next needed parent decision. The parent shows it to the user
-    in normal chat. It is not a separate routine notification.
-
-### Status contract
-
-`review_plan`, `review_assignment`, and `review_status` return JSON text.
-`review_finish` still returns the human-readable Markdown review brief.
-
-`review_status` version 1 has these stable fields:
-
-| Field | Meaning |
-| --- | --- |
-| `version` | Contract version, currently `1` |
-| `planID`, `revision` | Saved round ID and head/base pair, or `null` before planning |
-| `currentRevision` | Freshly read GitHub head/base pair, or `null` when unavailable |
-| `freshness` | `not_checked` before a plan, `current`, `stale`, or `unknown` |
-| `ready`, `problems` | Review gate result and reasons; not human approval |
-| `round` | Saved plan, reports, and conclusion, or `null` |
-| `missingAssignments` | Exact initial prompts for missing reports in an unfinished round |
-| `brief` | Human-readable Markdown with scores, findings, and limits |
-| `recovery` | Reminder hold and reason, or `null` for an old round not yet enabled |
-
-For example, a lead can read the result with
-`const status = JSON.parse(await tools.shepherd.review_status())`, then use
-`status.round?.reports` or pass each `status.missingAssignments[i].prompt`
-as the initial task for a fresh advisor. Do not read internal storage or ask
-advisors to read the lead's status.
-
-If GitHub times out, the tool still returns saved evidence and missing prompts.
-It sets `currentRevision: null`, `freshness: "unknown"`, and `ready: false`.
-A stale, unreadable, or unverified review never becomes a pass. Cancellation
-and authorization failures still fail the tool call rather than return evidence.
-
-### Scorecard
-
-| Score | Meaning |
-| --- | --- |
-| Completeness | Requirements and acceptance criteria met |
-| Correctness | Right results and preserved behavior |
-| Robustness | Safe failures, recovery, and boundary handling |
-| Simplicity | Least complexity needed for the actual goal |
-| Should merge | Strength of the recommendation to merge this revision |
-
-The first four scores use integers from 0 to 100. Should merge uses the same
-range, shown as a percentage. It is not a measured probability of defect-free
-code. Each score needs a reason. Each report and final scorecard states low,
-medium, or high confidence. Advisors can use `null` for a score outside their
-assessed perspective; the final merge scorecard cannot.
-
-No automatic average or numeric threshold grants a merge. The lead must
-explain disagreement, preserve limitations, and address blockers. High
-simplicity or completeness scores cannot cancel a correctness defect. "No
-findings" with evidence is valid. Taste is not a blocker.
-
-### Storage, retries, and guards
-
-`review/<owner>/<repo>/<number>` points to the active round.
-`review-round/<owner>/<repo>/<number>/<round-id>` stores each round, its
-assignments, immutable reports, and current lead conclusion in plugin storage.
-Nothing is posted to GitHub. The state survives restarts and workspace moves.
-A replacement lead cannot silently reuse another lead's round.
-`review-advisor/<session-id>` binds each reporting advisor to one round.
-`review-assignment/<session-id>` binds assignment recovery and submission to
-one advisor ID in that round. Existing string round bindings remain compatible
-with in-flight review tools and saved reports.
-
-The plugin serializes updates for each PR across loaded locations. It writes
-the round before its active pointer. Retrying the same plan tool call returns
-the same round; a new call starts a new round. An identical report retry is
-accepted, but a changed report, another session's report, or one session filling
-two advisor seats is rejected. Late reports for an old round are rejected.
-Missing or malformed state fails closed.
-
-Submission checks the local checkout and saves the report without calling GitHub.
-A changed GitHub head or base does not erase that evidence, but makes it stale.
-The receipt explicitly says freshness was not checked. An identical retry returns
-the same receipt even if the checkout has since changed. Status, final scorecards,
-and ready/reviewer/merge gates still require a fresh GitHub check. Unknown
-freshness never passes.
-
-### Stalled-panel recovery
-
-New plans enable recovery in `review-recovery/<owner>/<repo>/<number>`. Existing
-rounds have no implicit enrollment: some may have stopped under a user instruction
-that predates this feature. Their lead can enable reminders with
-`shepherd.review_recovery({paused: false, reason: "..."})`.
-
-After ten minutes with no lead, child, or report activity, the poller can send
-one reminder for the current missing-report set and unreported advisor sessions,
-or for a missing final scorecard. It uses the polled head **and base** and does
-nothing for stale, finished, held, or closed rounds. It also skips interrupted
-leads, missing workspaces, active leads, and active descendants. It reads all
-child-session pages before choosing a reminder. Unknown state cannot trigger one.
-
-Reminders go only to the owning lead, with no parent notification or PR write.
-The plugin does not launch advisors, copy reports, create conclusions, or grant
-approval. `agents/pr-lead.md` owns the recovery instructions. A lead checks current
-instructions and existing tasks, then starts missing advisors, resumes an advisor
-without a receipt, or records its conclusion.
-
-`review_recovery({paused: true, reason: "..."})` holds reminders across restarts
-and new rounds. Re-enabling starts a new ten-minute interval; it does not permit
-otherwise paused work. Control-call retries do not rearm the reminder. Each
-delivery saves its exact text and stable message ID before admission, so a lost
-reply or restart does not create a second message. Real panel progress can earn
-a new reminder; an unchanged stalled step does not produce periodic check-ins.
-
-The model-context rules apply to existing leads on their next turn, including
-after compaction. Installation does not wake every lead or send migration
-messages. A sleeping lead starts its panel on its next useful turn.
-`shepherd.status` includes saved final scores and the reviewed commits. It
-labels freshness as unchecked rather than reading GitHub for every status row.
-
-The shell permission guard checks supported `gh pr ready`, reviewer requests,
-and `gh pr merge` commands for tracked PRs. An origin's supported command does
-not bypass the panel. Draft undo and ordinary reads remain available. Existing
-draft, approval, thread, and CI checks still apply. Merges must include
-`--match-head-commit <reviewed-head>` so GitHub rejects a different head if it
-changes after the guard runs.
-
-These are action-time mistake guards, not a sandbox or a server-side required
-check. They do not control a human's GitHub UI, arbitrary scripts or clients,
-or later base changes while auto-merge or a merge queue waits. Never bypass
-them. Refresh the review when the head or base changes; use repository rules
-for server-side enforcement. Panel scores never grant the user's approval,
-mark a PR ready, request a reviewer, or merge by themselves.
+Advisors are read-only and return plain Markdown directly to the lead. There
+is no mandatory domain catalog, numeric scorecard, saved round state, or
+shell-command gate—GitHub branch protection and explicit parent-relayed user
+approval remain the boundary for marking ready, requesting reviewers, and
+merging.
 
 ## Post-merge cleanup
 

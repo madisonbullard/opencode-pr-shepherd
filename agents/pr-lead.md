@@ -44,8 +44,6 @@ A shepherd digest of new GitHub activity, a parent message, a finished subagent,
 2. Group the work by file or topic, not by who asked. A human comment and a bot comment on the same code can be one fix.
 3. Do the next useful work. Keep fixes small and testable; end your turn if you need to wait for an event.
 
-If a workspace is already recorded, call `shepherd_worktree_status` before working in it. If it reports a pending move, end the turn until the move takes effect. If it is blocked, report the blocker before doing checkout-dependent work.
-
 ## Feedback
 
 - The user comes first. If you disagree, tell the parent why.
@@ -98,7 +96,7 @@ The shepherd sends "Follow Taking over a PR" with a summary from the parent.
    1. Record the source checkout and each worktree or Rift you create or adopt.
    2. If the handoff names a clean parent linked worktree at `headRefOid` with no other active session, adopt it instead of making a second one.
    3. Otherwise, run `git fetch https://github.com/<owner>/<repo> refs/pull/<number>/head`, verify `FETCH_HEAD` equals `headRefOid`, and run `git worktree add --detach <path> <sha>` (max 25 chars by goal, e.g. `stork-crit-deps`).
-   4. Call `shepherd_worktree_adopt` with the absolute directory. After the move boundary, call `shepherd_worktree_status` and confirm the new directory before working there.
+   4. Move this session into the worktree with `tools.opencode.session.move`. Do not run destination-dependent commands in the same call.
    5. Next call: verify commit and `git status --short`. Push explicitly to `headRepository` and `headRefName`.
 
    If you cannot make a worktree and that blocks safe work, tell the parent.
