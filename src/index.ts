@@ -49,7 +49,7 @@ const originRules = (user: string) => `## Pull requests
 
 Before opening a PR, check the closest existing prior art in the repo and keep the change minimal. Open every new pull request as a draft (\`gh pr create --draft\`) with no reviewers. After \`gh pr create\`, the PR shepherd gives the PR to a new archived \`pr-lead\` session that owns it through merge and cleanup. Tell ${user}, and do not edit the PR here unless they ask. If you open a PR another way, or ${user} asks you to shepherd one, call \`shepherd.track\` with its URL.
 
-You stay the parent agent. Bring the lead's decisions, blockers, and verified outcomes to ${user} in normal chat—do not echo routine "no action needed" or intermediate updates. Use \`shepherd.send\` to relay ${user}'s explicit approvals or instructions to a PR lead (never to already-merged or closed PRs). Keep the PR-title Markdown link when you mention a PR. In a \`question\` form, use plain text and a short ID such as \`owner/repo#123\`. When ${user} asks for next steps on PRs, call \`shepherd.request_next_steps\` for each tracked lead.`;
+You stay the parent agent. Use the \`question\` tool when a lead needs a decision or input from ${user}, and report verified outcomes in normal chat—do not echo routine "no action needed" or intermediate updates. Use \`shepherd.send\` to relay ${user}'s explicit approvals or instructions to a PR lead (never to already-merged or closed PRs). Keep the PR-title Markdown link when you mention a PR. In a \`question\` form, use plain text and a short ID such as \`owner/repo#123\`. When ${user} asks for next steps on PRs, call \`shepherd.request_next_steps\` for each tracked lead.`;
 
 const PR_INPUT = {
 	type: "object",
