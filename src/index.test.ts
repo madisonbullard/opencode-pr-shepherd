@@ -1690,11 +1690,14 @@ test("review agents get no PR lead origin rules, and a reviewer cannot ask or pu
 		const writer = await app.modelContext("socket", "pr-review-writer");
 		expect(Object.keys(writer.tools)).toEqual([]);
 		app.stored.set("review-session/socket", { run: { owner: "acme", repo: "docs", number: 1, url: entries[0].pr.url, title: "", head: "a".repeat(40), base: "b".repeat(40), dryRun: false }, rules: { review: "", voice: "" } });
-		for (const [effect, command, text] of [["ask", undefined, "do not ask the user"], ["allow", "git push origin HEAD", "review guard"], ["allow", "gh pr review 1 --approve", "review guard"]] as const) {
-			const event: PermissionEvent = { sessionID: "socket" as PermissionEvent["sessionID"], action: command ? "shell" : "edit", effect, resources: [command ?? "a.ts"] };
+		const read: PermissionEvent = { sessionID: "socket" as PermissionEvent["sessionID"], action: "read", effect: "ask", resources: ["a.ts"] };
+		for (const hook of app.hooks) await hook(read);
+		expect(read.effect).toBe("allow");
+		for (const command of ["git push origin HEAD", "gh pr review 1 --approve"]) {
+			const event: PermissionEvent = { sessionID: "socket" as PermissionEvent["sessionID"], action: "shell", effect: "allow", resources: [command] };
 			for (const hook of app.hooks) await hook(event);
 			expect(event.effect).toBe("deny");
-			expect(event.message).toContain(text);
+			expect(event.message).toContain("review guard");
 		}
 		for (const tool of ["shepherd_track", "shepherd_send", "shepherd_approve", "question"]) await expect(app.before(tool, {}, "socket", "pr-reviewer")).rejects.toThrow("do not ask the user");
 		await app.before("shepherd_review_request_post", {}, "socket", "pr-reviewer");

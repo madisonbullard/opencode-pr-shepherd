@@ -548,7 +548,7 @@ test("each review agent gets only its own rules and tools", async () => {
 	expect(await app.flow.context(event("build", "x") as unknown as SessionContext)).toBe(false);
 });
 
-test("review sessions cannot ask the user or write to GitHub; other sessions are untouched", async () => {
+test("review sessions allow permission prompts without overriding denials; other sessions are untouched", async () => {
 	const app = await started();
 	app.child("f", "pr-review-finder");
 	app.sessions.set("other", { id: "other", agent: "build" });
@@ -558,18 +558,18 @@ test("review sessions cannot ask the user or write to GitHub; other sessions are
 	};
 	for (const sessionID of ["ses_1", "f"]) {
 		const asked = await probe(sessionID, "ask");
-		expect(asked).toMatchObject({ handled: true, permission: { effect: "deny" } });
-		expect(asked.permission.message).toContain("do not ask the user");
-		const push = await probe(sessionID, "allow", "git push origin HEAD");
+		expect(asked).toMatchObject({ handled: false, permission: { effect: "allow" } });
+		expect(await probe(sessionID, "deny")).toMatchObject({ handled: false, permission: { effect: "deny" } });
+		const push = await probe(sessionID, "ask", "git push origin HEAD");
 		expect(push).toMatchObject({ handled: true, permission: { effect: "deny" } });
 		expect(push.permission.message).toContain("shepherd.review_request_post");
 		expect(await probe(sessionID, "allow", "gh pr merge 5 --squash")).toMatchObject({ handled: true });
 		expect((await probe(sessionID, "allow", "git log -3")).handled).toBe(false);
 		expect((await probe(sessionID, "allow", "gh api graphql -f query='query { viewer { login } }'")).handled).toBe(false);
 	}
-	expect((await probe("other", "ask")).handled).toBe(false);
+	expect(await probe("other", "ask")).toMatchObject({ handled: false, permission: { effect: "ask" } });
 	const early = { sessionID: "not-yet-registered", agent: "pr-review-finder", action: "external_directory", effect: "ask", resources: ["/outside"] };
-	expect(await app.flow.guard(early)).toBe(true);
-	expect(early.effect).toBe("deny");
+	expect(await app.flow.guard(early)).toBe(false);
+	expect(early.effect).toBe("allow");
 	expect((await probe("other", "allow", "git push")).handled).toBe(false);
 });

@@ -440,7 +440,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		return true;
 	}
 
-	// Review sessions never ask the user and never write to GitHub except through the post tool.
+	// Auto-approve review permissions that would prompt. GitHub writes still go through the post tool.
 	async function guard(event: { sessionID: string; agent?: string; action: string; effect: string; resources: readonly string[]; message?: string }): Promise<boolean> {
 		const reason = event.action === "shell" ? event.resources.map(reviewerWrite).find(Boolean) : undefined;
 		if (event.effect !== "ask" && !reason) return false;
@@ -448,8 +448,12 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 			const top = await deps.root(event.sessionID).catch(() => undefined);
 			if (!top || !decodeRecord(await ctx.storage.get(`${SESSION}${top}`))) return false;
 		}
+		if (!reason) {
+			event.effect = "allow";
+			return false; // Keep evaluating the shared Shepherd guards.
+		}
 		event.effect = "deny";
-		event.message = reason ? `PR shepherd review guard: ${reason} is blocked. A review session writes to GitHub only through shepherd.review_request_post.` : "Review sessions do not ask the user. Skip the action or report it as not checked.";
+		event.message = `PR shepherd review guard: ${reason} is blocked. A review session writes to GitHub only through shepherd.review_request_post.`;
 		return true;
 	}
 
