@@ -269,6 +269,14 @@ The split is more than a prompt:
 - Plans expire after 30 minutes. Changes to the head, base, PR state, lead
   directory, saved panel, approvals, parent instructions, or observed material
   events require fresh planning. Unknown GitHub freshness blocks execution.
+- Use the native `shepherd_worktree_adopt` as the final planned action to bind
+  an existing clean linked Git worktree to the lead. It checks the GitHub
+  origin, current open PR head, and other active sessions before requesting a
+  move. On later lead `work_status` calls, Shepherd can return a misplaced lead
+  to that recorded worktree once, after repeating the checks. The next plan
+  must wait until the move is observed and verified; the old batch is stale.
+  A pending or rejected move is shown in `shepherd.status` and is not retried
+  automatically. Worktrees that were never adopted are not inferred.
 - The lead is the only source writer and applies the planner's literal patches.
   No generic worker can replace the planner or become a second writer. The
   plugin blocks write steps while direct advisors run. Advisors remain fresh,

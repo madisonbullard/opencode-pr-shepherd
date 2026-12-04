@@ -247,7 +247,7 @@ group("pr-lead.md", () => {
 		]) expect(text).toContain(rule);
 		expect(text).not.toContain("resource: general");
 		const planner = await Bun.file(new URL("../agents/pr-planner.md", import.meta.url)).text();
-		expect(planner.split(/\s+/).length).toBeLessThan(2700);
+		expect(planner.split(/\s+/).length).toBeLessThan(2800);
 		for (const rule of [
 			"shepherd.tell_origin", "Never ask the user for input", "not the user's approval",
 			"Do not send progress", "end your turn without a message", "Never wait or poll",

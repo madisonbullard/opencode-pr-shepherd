@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import { exec } from "./command";
 import { key, words, type Tracked } from "./core";
 import { serial } from "./lock";
+import type { Worktree } from "./workspace";
 
 const PLANNER = "pr-planner";
 const MAX_AGE = 30 * 60_000;
@@ -24,7 +26,18 @@ type Revision = { state: string; head: string; base: string };
 type IO = {
 	revision(entry: Tracked, cwd: string, signal: AbortSignal): Promise<Revision>;
 	active(): Promise<string[]>;
+	verifyWorktree(entry: Tracked, directory: string, head: string, signal: AbortSignal): Promise<Worktree>;
 };
+type Workspace = Worktree & { state: "pending" | "recovered" | "blocked"; problem?: string };
+export async function leadWorkspace(ctx: Plugin.Context, entry: Tracked): Promise<Workspace | undefined> {
+	const raw = await ctx.storage.get(`execution/${entry.sessionID}/workspace`) as Partial<Workspace> | undefined;
+	if (raw === undefined) return;
+	if (!raw || typeof raw.directory !== "string" || !isAbsolute(raw.directory) ||
+		typeof raw.gitDir !== "string" || !isAbsolute(raw.gitDir) ||
+		(raw.state !== "pending" && raw.state !== "recovered" && raw.state !== "blocked") ||
+		(raw.problem !== undefined && typeof raw.problem !== "string")) throw new Error("Invalid recorded lead worktree");
+	return raw as Workspace;
+}
 const prefix = (entry: Tracked) => `execution/${entry.sessionID}`;
 const lock = (entry: Tracked) => `pr-shepherd:execution:${entry.sessionID}`;
 const canonical = (value: unknown): string => {
@@ -132,6 +145,53 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 	const enable = async (entry: Tracked) => { await ctx.storage.set(`${prefix(entry)}/enabled`, true); };
 	const load = async (entry: Tracked) => parsePlan(await ctx.storage.get(`${prefix(entry)}/plan`));
 	const save = async (entry: Tracked, plan: Plan) => { await ctx.storage.set(`${prefix(entry)}/plan`, plan); };
+	const workspace = (entry: Tracked) => leadWorkspace(ctx, entry);
+	const saveWorkspace = (entry: Tracked, value: Workspace) => ctx.storage.set(`${prefix(entry)}/workspace`, value);
+	const invalidate = (entry: Tracked) => ctx.storage.set(`${prefix(entry)}/event`, randomUUID());
+	async function queueMove(entry: Tracked, target: Worktree) {
+		await invalidate(entry);
+		await saveWorkspace(entry, { ...target, state: "pending" });
+		try {
+			await ctx.session.move({ sessionID: entry.sessionID, directory: target.directory, delivery: "steer" });
+		} catch (error) {
+			const problem = `Worktree move failed: ${error instanceof Error ? error.message : String(error)}`;
+			await saveWorkspace(entry, { ...target, state: "blocked", problem });
+			throw new Error(problem);
+		}
+	}
+	async function recoverWorkspace(entry: Tracked, signal: AbortSignal, isLead: boolean): Promise<Workspace | undefined> {
+		return serial(lock(entry), async () => {
+			const target = await workspace(entry);
+			if (!target) return;
+			const cwd = (await ctx.session.get({ sessionID: entry.sessionID })).location.directory;
+			const arrived = cwd === target.directory;
+			if (!isLead || (arrived ? target.state === "recovered" : target.state !== "recovered")) return target;
+			if ((await load(entry))?.inFlight) return { ...target, state: "blocked" as const, problem: "An executor action still has no receipt" };
+			try {
+				const revision = await io.revision(entry, cwd, signal);
+				if (revision.state !== "OPEN") return;
+				const checked = await io.verifyWorktree(entry, target.directory, revision.head, signal);
+				if (checked.directory !== target.directory || checked.gitDir !== target.gitDir) throw new Error("Recorded worktree identity changed");
+				const fresh = await io.revision(entry, cwd, signal);
+				if (fresh.state !== "OPEN" || fresh.head !== revision.head) throw new Error("PR head or state changed during worktree verification");
+				if (arrived) {
+					const confirmed: Workspace = { ...checked, state: "recovered" };
+					await saveWorkspace(entry, confirmed);
+					return confirmed;
+				}
+				// No saved action may survive a move, even if it was planned in the
+				// destination before the lead became detached from it.
+				await queueMove(entry, checked);
+			} catch (error) {
+				const latest = await workspace(entry);
+				if (latest?.state === "blocked" && !arrived) return latest;
+				const blocked = { ...target, state: "blocked" as const, problem: error instanceof Error ? error.message : String(error) };
+				await saveWorkspace(entry, blocked);
+				return blocked;
+			}
+			return await workspace(entry);
+		});
+	}
 	async function bound(entry: Tracked): Promise<string | undefined> {
 		const id = await ctx.storage.get(`${prefix(entry)}/planner`);
 		if (id === undefined) return;
@@ -170,7 +230,7 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 			launchesOnly ? round : typeof round === "string" ? ctx.storage.get(`review-round/${key(entry.pr)}/${round}`) : undefined,
 			ctx.storage.get(`review-recovery/${key(entry.pr)}`),
 		]);
-		return { cwd: session.location.directory, hash: createHash("sha256").update(canonical(facts)).digest("hex") };
+		return { cwd: session.location.directory, revision: facts[0], hash: createHash("sha256").update(canonical(facts)).digest("hex") };
 	}
 	async function current(entry: Tracked, plan: Plan | undefined, signal: AbortSignal, allowComplete = false) {
 		if (!plan) throw new Error("Ask the persistent planner for a work plan first");
@@ -179,6 +239,9 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 		if (plan.expiresAt <= Date.now()) throw new Error("Work plan expired; ask the planner");
 		if (plan.inFlight) throw new Error("A step is in flight or has no receipt; ask the planner before retrying");
 		const fresh = await stamp(entry, signal, plan.steps);
+		const target = await workspace(entry);
+		if (fresh.revision.state === "OPEN" && target &&
+			(target.state !== "recovered" || fresh.cwd !== target.directory)) throw new Error("Lead worktree is not verified; read shepherd.work_status");
 		if (fresh.hash !== plan.stamp || fresh.cwd !== plan.cwd) throw new Error("Work plan is stale; ask the planner for a fresh plan");
 		if (!allowComplete && plan.next >= plan.steps.length) throw new Error("Work plan complete; ask the planner for the next decision");
 		return plan;
@@ -193,7 +256,7 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 	}
 	await ctx.tool.transform((editor) => {
 		editor.add({
-			name: "work_status", description: "Lead/planner: read the persistent planner, exact next action, and execution receipts. First use enables planned execution for an older lead.",
+			name: "work_status", description: "Lead/planner: read the persistent planner, exact next action, and execution receipts. Lead also checks or recovers its recorded worktree.",
 			input: empty, options: { namespace: "shepherd", codemode: false },
 			async execute(_input, context) {
 				const entry = await ownedFor(context.sessionID);
@@ -201,21 +264,57 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 				if (!entry || !(session.id === entry.sessionID && session.agent === "pr-lead") && !(session.agent === PLANNER && session.parentID === entry.sessionID)) throw new Error("Only the owning lead or planner can read execution state");
 				if (session.agent === PLANNER) await assertPlanner(context.sessionID);
 				else await enable(entry);
+				const target = await recoverWorkspace(entry, context.signal, session.id === entry.sessionID);
 				const [plan, plannerSessionID, lead] = await Promise.all([load(entry), bound(entry), ctx.session.get({ sessionID: entry.sessionID })]);
 				let problem: string | null = null;
 				try { await current(entry, plan, context.signal, true); } catch (error) { problem = error instanceof Error ? error.message : String(error); }
+				if (target?.problem && problem) problem = target.problem;
 				const next = !problem && plan ? plan.steps[plan.next] : undefined;
 				return { content: JSON.stringify({
 					version: 1, plannerSessionID: plannerSessionID ?? null, leadDirectory: lead.location.directory,
+					workspace: target ?? null,
 					plannerPrompt: `Plan work for ${entry.pr.url}. Lead session: ${entry.sessionID}. Read the PR, repository rules, and fresh state in ${lead.location.directory}. Call shepherd.work_status, then save exact batched actions with shepherd.work_plan. You own planning and final review synthesis. Preserve all user limits and verified approvals; ask the lead to relay decisions.`,
 					planID: plan?.id ?? null, goal: plan?.goal ?? null, problem,
-					phase: problem ? "needs_planner" : !plan?.steps.length ? "waiting" : next ? "executing" : "complete",
+					phase: target?.state === "pending" || target?.state === "blocked" && problem ? "waiting"
+						: problem ? "needs_planner" : !plan?.steps.length ? "waiting" : next ? "executing" : "complete",
 					next: next ? {
 						tool: next.tool, expected: next.expected, stopWhen: next.stopWhen,
 						...(next.call ? { code: code(next) } : { input: JSON.parse(next.inputJSON) }),
 					} : null,
 					results: session.agent === PLANNER ? plan?.results ?? [] : plan?.results.slice(-1) ?? [],
 				}) };
+			},
+		});
+		editor.add({
+			name: "worktree_adopt", description: "Lead only, as the final native step of a saved plan: verify and adopt an existing clean linked Git worktree at the open PR head. Read work_status after the move boundary.",
+			input: { type: "object", properties: { directory: text }, required: ["directory"], additionalProperties: false },
+			options: { namespace: "shepherd", codemode: false },
+			async execute(input, context) {
+				const entry = await ownedFor(context.sessionID);
+				const lead = await ctx.session.get({ sessionID: context.sessionID });
+				if (!entry || lead.id !== entry.sessionID || lead.agent !== "pr-lead" || lead.fork) throw new Error("Only the owning lead can adopt its worktree");
+				const { directory } = input as { directory: string };
+				if (!isAbsolute(directory)) throw new Error("Use an absolute worktree directory");
+				return serial(lock(entry), async () => {
+					const plan = await load(entry);
+					if (plan?.inFlight?.id !== `${context.messageID}/${context.id}` ||
+						plan.inFlight.tool !== "shepherd_worktree_adopt" || plan.inFlight.inputJSON !== canonical(input) ||
+						plan.next !== plan.steps.length - 1) throw new Error("Adopt only as the final exact planned action");
+					const previous = await workspace(entry);
+					if (previous) throw new Error("This lead already has a recorded worktree");
+					const revision = await io.revision(entry, lead.location.directory, context.signal);
+					if (revision.state !== "OPEN") throw new Error("Only an open PR can adopt a worktree");
+					const checked = await io.verifyWorktree(entry, directory, revision.head, context.signal);
+					const fresh = await stamp(entry, context.signal, plan.steps);
+					if (fresh.hash !== plan.stamp || fresh.cwd !== plan.cwd) throw new Error("Work plan changed during worktree verification");
+					if (lead.location.directory === checked.directory) {
+						await saveWorkspace(entry, { ...checked, state: "recovered" });
+						await invalidate(entry);
+						return { content: "Worktree verified and recorded. Read work_status and replan." };
+					}
+					await queueMove(entry, checked);
+					return { content: "Worktree move requested. Read work_status after the move boundary; do not run destination tools yet." };
+				});
 			},
 		});
 		editor.add({
@@ -236,6 +335,7 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 				if (Object.keys(raw).some((name) => !["goal", "steps"].includes(name)) || typeof raw.goal !== "string" || !raw.goal.trim() || raw.goal.length > 24_000 || !Array.isArray(raw.steps) || raw.steps.length > 12) throw new Error("Expected a goal and at most 12 exact steps");
 				const goal = raw.goal.trim();
 				const steps = raw.steps.map(parseStep);
+				if (steps.some((step, index) => step.tool === "shepherd_worktree_adopt" && (step.call || index !== steps.length - 1))) throw new Error("Worktree adoption must be the final native action");
 				return serial(lock(entry), async () => {
 					const state = await stamp(entry, context.signal, steps);
 					const id = createHash("sha256").update(`${entry.sessionID}/${context.messageID}/${context.id}`).digest("hex");
@@ -270,7 +370,7 @@ export async function planning(ctx: Plugin.Context, ownedFor: (id: string) => Pr
 	return {
 		enabled, enable, assertPlanner, planner: bound,
 		async invalidate(entry: Tracked) {
-			if (await enabled(entry)) await serial(lock(entry), async () => { await ctx.storage.set(`${prefix(entry)}/event`, randomUUID()); });
+			if (await enabled(entry)) await serial(lock(entry), async () => { await invalidate(entry); });
 		},
 		async before(event: Before) {
 			const entry = await ownedFor(event.sessionID);

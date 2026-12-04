@@ -122,9 +122,10 @@ The shepherd sends "Follow Taking over a PR" with a summary from the parent.
 1. Read the PR. If it is merged, do "After merge". If it is closed, tell the parent and stop.
 2. Set up the workspace:
    1. Record the source checkout and each worktree or Rift you create or adopt.
-   2. If the handoff names a clean parent linked worktree at `headRefOid` with no other active session, adopt it (`session_move`) instead of making a second one.
-   3. Otherwise, run `git fetch https://github.com/<owner>/<repo> refs/pull/<number>/head`, verify `FETCH_HEAD` equals `headRefOid`, run `git worktree add --detach <path> <sha>` (max 25 chars by goal, e.g. `stork-crit-deps`), and `session_move` to it.
-   4. Next call: verify commit and `git status --short`. Push explicitly to `headRepository` and `headRefName`.
+   2. If the handoff names a clean parent linked worktree at `headRefOid` with no other active session, adopt it instead of making a second one.
+   3. Otherwise, run `git fetch https://github.com/<owner>/<repo> refs/pull/<number>/head`, verify `FETCH_HEAD` equals `headRefOid`, and run `git worktree add --detach <path> <sha>` (max 25 chars by goal, e.g. `stork-crit-deps`).
+   4. End the plan with the native `shepherd_worktree_adopt` action and `{"directory":"/absolute/worktree"}` (omit `call`). It records the verified worktree and requests the move. Plan destination work only after the lead's `work_status` confirms the new directory. If recovery reports pending or blocked, do not plan another move around it.
+   5. Next call: verify commit and `git status --short`. Push explicitly to `headRepository` and `headRefName`.
 
    If you cannot make a worktree and that blocks safe work, tell the parent.
 3. Do a full pass over reviews, comments, threads, and checks.
