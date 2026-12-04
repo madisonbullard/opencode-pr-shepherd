@@ -23,35 +23,49 @@ matter to your work. See "Features and settings".
 ```sh
 git clone https://github.com/madisonbullard/opencode-pr-shepherd ~/src/opencode-pr-shepherd
 cd ~/src/opencode-pr-shepherd && bun install && bun run build
-ln -s ~/src/opencode-pr-shepherd/agents/pr-lead.md ~/.config/opencode/agents/pr-lead.md
-ln -s ~/src/opencode-pr-shepherd/agents/pr-planner.md ~/.config/opencode/agents/pr-planner.md
-ln -s ~/src/opencode-pr-shepherd/agents/pr-advisor.md ~/.config/opencode/agents/pr-advisor.md
-for name in pr-reviewer pr-review-finder pr-review-skeptic pr-review-writer assistant; do
-	ln -s ~/src/opencode-pr-shepherd/agents/$name.md ~/.config/opencode/agents/$name.md
-done
+bun run setup
 ```
 
-Add the plugin to `opencode.jsonc`. Set `owner` to your name, so the agents
-and plugin messages use it. Without `owner`, they say "the user". Set the agent
-models in the same file if you want models other than your default:
+Setup asks for your name, the features you want, review scope and policy,
+timing, and agent models. It shows the changes and asks before it writes.
+A new setup leaves review requests off. Choose `dry-run` for local reports
+or `live` to permit posting reviews to GitHub. Use `opencode models` to find
+model IDs. If you do not use OpenRouter, choose available models for the lead
+and planner instead of the suggested models. An ID without `#variant` uses
+the model's default reasoning.
 
-```jsonc
-{
-	"$schema": "https://opencode.ai/config.json",
-	"plugins": [
-		{ "package": "/absolute/path/to/opencode-pr-shepherd", "options": { "owner": "Ada" } }
-	],
-	"agents": {
-		"pr-lead": { "model": "<provider>/<model>" },
-		"pr-planner": { "model": "<provider>/<strong-model>" },
-		"pr-advisor": { "model": "<provider>/<model>" },
-		"pr-reviewer": { "model": "<provider>/<model>" },
-		"pr-review-finder": { "model": "<provider>/<model>" },
-		"pr-review-skeptic": { "model": "<provider>/<strong-model>" },
-		"pr-review-writer": { "model": "<provider>/<model>" }
-	}
-}
+Setup adds the local plugin and links its eight agent definitions into
+OpenCode's `agents/` directory. Keep the checkout in place. It preserves
+unrelated settings and JSONC comments. It looks in `OPENCODE_CONFIG_DIR`,
+then `$XDG_CONFIG_HOME/opencode`, then `~/.config/opencode`. Use `--config`
+to select a different file or resolve an ambiguity if both `opencode.json`
+and `opencode.jsonc` exist. When moving from another Shepherd checkout, add
+`--replace-agent-links` to repoint existing links. Setup does not overwrite
+custom agent files.
+
+### Prefill answers or run without prompts
+
+Any flag can answer its prompt in advance. Use `--non-interactive` in scripts,
+and add `--dry-run --json` for a machine-readable preview. Remove `--dry-run`
+to apply the same settings. For example:
+
+```sh
+bun run setup --non-interactive --dry-run --json \
+  --owner Ada \
+  --review-requests dry-run --review-orgs acme \
+  --model 'pr-lead=openai/gpt-6.2-sol#medium' \
+  --model 'pr-planner=openrouter/google/gemini-4-neon' \
+  --project ~/src/acme \
+  --project-model 'pr-planner=openai/gpt-6.2-sol#high'
 ```
+
+Run `bun run setup --help` for all options. `--policy-dir` points at an existing
+private [policy folder](#policy-folder); leave it unset for the included rules.
+Use `--model AGENT=inherit` to remove a global model pin and let OpenCode
+choose the model, or `--project-model AGENT=global` to remove a project
+override. You can repeat both model flags. Re-running setup with the same
+answers does not rewrite the files. Setup does not sign in to GitHub or
+configure model provider credentials.
 
 The plugin tells top-level sessions how to work with the shepherd, so you do
 not need shepherd rules in your global `AGENTS.md`.
@@ -225,9 +239,12 @@ this repository.
 
 ## Cheaper execution, strong planning
 
-The supplied lead uses **GPT-6 Luna, high reasoning**. Its persistent
-`pr-planner` uses **Gemini 4 Neon, high reasoning**. Configure both under `agents`
-to use other models. Review advisors keep their own model configuration.
+For a new installation, setup suggests **GPT-6 Luna, high reasoning** for the
+lead and **Gemini 4 Neon, high reasoning** for the persistent `pr-planner`.
+The model pins live under `agents` in OpenCode config so global and project
+settings can override them. If an older manual installation relied on the
+model pins in the Markdown files, set its lead and planner models during
+setup. Review advisors keep their own model configuration.
 New lead sessions explicitly select the configured lead model instead of
 inheriting the origin's model.
 

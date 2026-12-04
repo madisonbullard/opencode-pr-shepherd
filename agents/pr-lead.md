@@ -1,7 +1,6 @@
 ---
 description: Executes exact plans for one PR. Uses a persistent strong planner for all consequential decisions.
 mode: primary
-model: openrouter/openai/gpt-6-luna#high
 steps: 9999
 permissions:
   - { action: subagent, resource: "*", effect: deny }

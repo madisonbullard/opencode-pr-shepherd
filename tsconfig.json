@@ -9,5 +9,5 @@
 		"allowImportingTsExtensions": true,
 		"types": ["node"]
 	},
-	"include": ["src/index.ts", "src/gui.ts", "vite.config.ts"]
+	"include": ["src/index.ts", "src/gui.ts", "src/setup.ts", "vite.config.ts"]
 }

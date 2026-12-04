@@ -241,7 +241,7 @@ group("pr-lead.md", () => {
 		const text = await read();
 		expect(text.split(/\s+/).length).toBeLessThan(850);
 		for (const rule of [
-			"gpt-6-luna#high", "pr-planner", "Do not plan", "shepherd.work_status", "shepherd.work_stop",
+			"pr-planner", "Do not plan", "shepherd.work_status", "shepherd.work_stop",
 			"next.code", "sessionID", "Never set a model override", "empty batch", "Never wait or poll",
 			"Never ask the user for input", 'kind: "blocker"', "shepherd.approve", "Leave this session archived",
 		]) expect(text).toContain(rule);
@@ -256,7 +256,7 @@ group("pr-lead.md", () => {
 			"--match-head-commit", "reports MERGED", "force: false", "Leave it archived", "Never delete a session or archive another one",
 			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", "shepherd.review_detail", "shepherd.approve", "shepherd.ready", "shepherd.merge", 'kind: "outcome"', "parent linked worktree",
 		]) expect(planner).toContain(rule);
-		for (const rule of ["gemini-4-neon#high", "shepherd.work_plan", "up to 12", "expected result", "stop condition", "empty batch", "not user approval"]) expect(planner).toContain(rule);
+		for (const rule of ["shepherd.work_plan", "up to 12", "expected result", "stop condition", "empty batch", "not user approval"]) expect(planner).toContain(rule);
 	});
 	test("removes every worktree and Rift the PR created and drops retired channels", async () => {
 		const text = await Bun.file(new URL("../agents/pr-planner.md", import.meta.url)).text();
