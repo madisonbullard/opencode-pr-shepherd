@@ -679,7 +679,6 @@ export default Plugin.define({
 			if (![LEAD, ADVISOR, "pr-reviewer"].includes(event.agent)) delete event.tools.shepherd_tell_assistant;
 			if (AUTOMATED.includes(event.agent)) delete event.tools.shepherd_review_request_start;
 			if (assistantFeed && event.agent === ASSISTANT) {
-				for (const name of Object.keys(event.tools)) if (name.startsWith("shepherd_")) delete event.tools[name];
 				if (owner) event.system.push({ type: "text", text: `The user is ${owner}.` });
 				return;
 			}

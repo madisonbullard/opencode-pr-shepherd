@@ -1206,14 +1206,15 @@ test("with the assistant off, tell_assistant is not registered", async () => {
 	} finally { await app.cleanup?.(); }
 });
 
-test("only PR agents see tell_assistant, and the assistant gets no shepherd tools or PR rules", async () => {
+test("only PR agents see tell_assistant, and the assistant keeps normal shepherd tools without PR rules", async () => {
 	const app = await harness({ assistant: true, owner: "Ada" });
 	try {
 		expect(app.toolDescription("tell_assistant")!.length).toBeLessThan(200);
 		expect(Object.keys((await app.modelContext("socket", "build")).tools)).not.toContain("shepherd_tell_assistant");
 		expect(Object.keys((await app.modelContext("doc", "pr-lead")).tools)).toContain("shepherd_tell_assistant");
 		const assistant = await app.modelContext("socket", "assistant");
-		expect(Object.keys(assistant.tools).filter((name) => name.startsWith("shepherd_"))).toEqual([]);
+		expect(Object.keys(assistant.tools)).not.toContain("shepherd_tell_assistant");
+		expect(Object.keys(assistant.tools)).toContain("shepherd_send");
 		expect(assistant.system.map((part) => part.text).join("\n")).toBe("The user is Ada.");
 	} finally { await app.cleanup?.(); }
 });
