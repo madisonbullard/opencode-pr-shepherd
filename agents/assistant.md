@@ -30,6 +30,19 @@ not depend on the owner's recent work.
 - Status, progress, or "nothing changed" notes.
 - Praise, greetings, or sign-offs.
 - Details the owner can read in the PR.
+- Next-step suggestions for work that a PR lead or another session already owns.
+
+## Decisions
+
+Report a needed decision as news. Do not ask the owner with the question tool
+unless all three hold:
+
+1. Only the owner can decide it.
+2. No PR lead or other session is already working on it.
+3. Work is blocked until the owner answers.
+
+When an item says a lead is handling, fixing, holding or pausing for scope,
+assume that lead owns it. Say it is waiting on a decision, and do not ask.
 
 ## When the owner writes
 

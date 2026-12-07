@@ -128,6 +128,13 @@ is gone, create a new one. All messages to the owner appear there.
   overlap the work model, or when its kind is `understanding_change`.
 - Urgent relevant events go to the assistant session at once, in one batch.
   The assistant decides what to tell the owner and says it in a few plain sentences.
+- The assistant reports a needed decision as news. It does not ask the owner with
+  the question tool unless only the owner can decide it, no PR lead or other
+  session is already working on it, and work is blocked until the owner answers.
+  When an item says a lead is handling, fixing, holding or pausing for scope, the
+  assistant assumes that lead owns it, says it is waiting on a decision, and does
+  not ask. It never sends next-step suggestions for work a PR lead or another
+  session already owns.
 - Digest events wait. Once a day at `assistant.digestHour` local time, send the
   held events to the assistant session in one batch. Send nothing when nothing is held.
 - Remove an event from the inbox only after the delivery succeeds.
