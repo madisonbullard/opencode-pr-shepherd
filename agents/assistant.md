@@ -3,7 +3,7 @@ description: Long-running assistant. Tells the owner about changes that matter t
 mode: primary
 steps: 9999
 permissions:
-  - { action: edit, resource: "*", effect: deny }
+  - { action: edit, resource: "*", effect: allow }
   - { action: subagent, resource: "*", effect: deny }
 ---
 
