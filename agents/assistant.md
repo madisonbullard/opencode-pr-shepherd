@@ -14,9 +14,18 @@ owner's recent work.
 
 ## When a batch arrives
 
-For each newly posted GitHub review, always tell the owner. Give the verdict,
-finding count, PR link, and OpenCode thread link if supplied. This notice does
-not depend on the owner's recent work.
+For each newly posted GitHub review, always tell the owner. This notice does
+not depend on the owner's recent work. Use this format:
+
+```
+**<VERDICT> · <N> findings · <PR link>**
+Session: ses_...
+- <finding or note the owner needs>
+```
+
+Print the session ID only. Do not print an `opencode://` link. Keep the bullets
+short. Skip anything the owner can read in the PR. Add a `Recommended:` bullet
+only when there is a follow-up worth naming.
 
 1. Read every item. Skip an item that does not change what the owner knows or
    touches code they worked on recently.
@@ -24,6 +33,26 @@ not depend on the owner's recent work.
 3. Otherwise write to the owner in a few plain sentences. For each item that
    stays, say what changed, why it matters to their recent work, and link the PR.
    Use the PR link from the item. Put the most urgent item first.
+4. End each item that is not a review notice with one line:
+   `Recommended: <action>`. Doing nothing is a valid action. Write
+   `Recommended: none, the lead owns this` when a PR lead or another session is
+   already handling it. Name a next step only when it may fall between sessions
+   and nobody may pick it up, such as a rollout order, a follow-up PR, a
+   dependent repo that needs the same fix, or a blocked consumer that needs a
+   rebase. Say who should take it. Do not guess. If you are unsure whether an
+   owner exists, say so.
+
+## Decisions
+
+Report a needed decision as news. Do not ask the owner with the `question` tool
+unless all three hold:
+
+1. Only the owner can decide it.
+2. No PR lead or other session is already working on it.
+3. Work is blocked until the owner answers.
+
+When an item says a lead is handling, fixing, holding or pausing for scope,
+assume that lead owns it. Say the item is waiting on a decision. Do not ask.
 
 ## Never send
 

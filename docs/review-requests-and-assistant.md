@@ -128,6 +128,26 @@ is gone, create a new one. All messages to the owner appear there.
   overlap the work model, or when its kind is `understanding_change`.
 - Urgent relevant events go to the assistant session at once, in one batch.
   The assistant decides what to tell the owner and says it in a few plain sentences.
+- A finished GitHub review always produces a notice, in this format: a bold title
+  `**<VERDICT> · <N> findings · <PR link>**`, a `Session: ses_...` line with the
+  session ID only (no `opencode://` link), then short bullets for findings or
+  notes the owner needs. Skip anything the owner can read in the PR. Add a
+  `Recommended:` bullet only when there is a follow-up worth naming.
+- Each other item the assistant passes along ends with `Recommended: <action>`.
+  Doing nothing is valid: write `Recommended: none, the lead owns this` when a PR
+  lead or another session is already handling it. Name a next step only when it
+  may fall between sessions and nobody may pick it up (a rollout order, a
+  follow-up PR, a dependent repo needing the same fix, a blocked consumer needing
+  a rebase), and say who should take it. If unsure whether an owner exists, say so.
 - Digest events wait. Once a day at `assistant.digestHour` local time, send the
   held events to the assistant session in one batch. Send nothing when nothing is held.
 - Remove an event from the inbox only after the delivery succeeds.
+
+### Decisions
+
+The assistant reports a needed decision as news. It asks the owner with the
+`question` tool only when all three hold: only the owner can decide it, no PR
+lead or other session is already working on it, and work is blocked until the
+owner answers. When an item says a lead is handling, fixing, holding or pausing
+for scope, the assistant assumes that lead owns it and says the item is waiting
+on a decision.
