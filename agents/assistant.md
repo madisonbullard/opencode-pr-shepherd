@@ -11,8 +11,9 @@ owner's recent work.
 
 ## When a batch arrives
 
-For each newly posted GitHub review, always tell the owner. This notice does
-not depend on the owner's recent work. Use this format:
+For each newly posted `REQUEST CHANGES` GitHub review, always tell the owner.
+This notice does not depend on the owner's recent work. Skip `APPROVE` and
+`COMMENT` reviews. Use this format:
 
 ```
 **<VERDICT> · <N> findings · <PR link>**
@@ -24,8 +25,9 @@ Print the session ID only. Do not print an `opencode://` link. Keep the bullets
 short. Skip anything the owner can read in the PR. Add a `Recommended:` bullet
 only when there is a follow-up worth naming.
 
-1. Read every item. Skip an item that does not change what the owner knows or
-   touches code they worked on recently.
+1. Read every item. Skip any self-contained mid-PR bug that a PR lead is
+   already fixing on its own branch, and skip any item that does not escape its
+   PR or affect the owner's other work or decisions.
 2. If nothing is left, end your turn. Say nothing.
 3. Otherwise write to the owner in a few plain sentences. For each item that
    stays, say what changed, why it matters to their recent work, and link the PR.

@@ -1,14 +1,14 @@
 // Input and rules of `shepherd.tell_assistant`. The tool appends an event; the assistant feature delivers it.
 import type { AssistantEvent } from "./assistant-events";
 
-export const TELL_ASSISTANT_DESCRIPTION = "Only for a major finding that changes how a system works. Never for status or progress. Reaches the owner through the assistant.";
+export const TELL_ASSISTANT_DESCRIPTION = "Only when a finding affects work outside this PR or is blocked on the owner. Never for self-contained bugs the lead is fixing, status, or progress.";
 
 export const TELL_ASSISTANT_INPUT = {
 	type: "object",
 	properties: {
 		title: { type: "string", description: "One line: what changed" },
-		body: { type: "string", description: "A few plain sentences: what is true now, and why it matters" },
-		urgency: { type: "string", enum: ["urgent", "digest"], description: "urgent: tell the owner now. digest: hold for the daily digest" },
+		body: { type: "string", description: "A few plain sentences: what is true now, and what outside this PR is affected" },
+		urgency: { type: "string", enum: ["urgent", "digest"], description: "urgent: only for cross-PR conflicts or decisions blocked on the owner. digest: hold for the daily digest" },
 		repo: { type: "string", description: "owner/name of the repo, if known" },
 		pr: { type: "string", description: "PR URL, if any" },
 		paths: { type: "array", items: { type: "string" }, description: "Repo-relative paths the finding touches" },

@@ -333,7 +333,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 					: `Posted a ${rendered.event} review on ${run.url} with ${rendered.comments.length} inline comments.`;
 			}
 			await update(run, (state) => ({ ...(state ?? { requestedAt: Date.now() }), reviewed: run.head }));
-			if (run.dryRun || newlyPosted) await emitAssistantEvent(ctx.storage, {
+			if ((run.dryRun || newlyPosted) && rendered.event === "REQUEST_CHANGES") await emitAssistantEvent(ctx.storage, {
 				id: `review-${key.replaceAll("/", "-")}-${run.head.slice(0, 12)}`, source: "review-requests",
 				kind: newlyPosted ? "review_posted" : "review_finished", urgency: newlyPosted ? "urgent" : "digest",
 				title: `Reviewed ${label(run)}: ${rendered.event}${run.dryRun ? " (dry run)" : ""}`,

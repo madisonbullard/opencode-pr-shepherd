@@ -135,9 +135,11 @@ this thread. Do not resubmit the earlier findings as-is. If the PR closed, stop.
 If it fails for another reason, retry once, then stop and say why.
 
 Call `shepherd.tell_assistant` (with `repo`, `pr`, and `paths`) only when the PR
-changes a contract, a data model, or runtime behavior that other teams rely on.
-Do it once, with one short sentence. Otherwise do not call it: the post tool
-already tells the assistant about the review.
+changes a shared contract, data model, or runtime behavior that affects work
+outside this PR. Use `digest` unless it actively breaks or blocks other work.
+Do it once, with one short sentence. Never call it for self-contained review
+findings on the PR itself: the post tool already notifies the assistant on
+`REQUEST_CHANGES` reviews.
 
 When the tool succeeds, end with one short line: the verdict and the finding
 count.
