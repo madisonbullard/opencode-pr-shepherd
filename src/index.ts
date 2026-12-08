@@ -28,6 +28,7 @@ import { serial } from "./lock";
 import { baseline, decodeCursor, digest, step, type Cursor } from "./pulse";
 import { agentMessage, directSessionWrite, inboxCommand, INBOX_BLOCKED, routing } from "./routing";
 import { ASSISTANT, AUTOMATED } from "./assistant";
+import { loadAssistantMemory } from "./assistant-memory";
 import { emitAssistantEvent } from "./assistant-events";
 import { parseTell, tellSource, TELL_ASSISTANT_DESCRIPTION, TELL_ASSISTANT_INPUT } from "./assistant-tool";
 import { wireAssistant } from "./assistant-wire";
@@ -680,6 +681,11 @@ export default Plugin.define({
 			if (AUTOMATED.includes(event.agent)) delete event.tools.shepherd_review_request_start;
 			if (assistantFeed && event.agent === ASSISTANT) {
 				if (owner) event.system.push({ type: "text", text: `The user is ${owner}.` });
+				const memory = await loadAssistantMemory(config.assistant.memoryDir).catch((error) => {
+					report("could not load assistant memory", error);
+					return undefined;
+				});
+				if (memory) event.system.push({ type: "text", text: memory });
 				return;
 			}
 			if (await review?.context(event)) return;

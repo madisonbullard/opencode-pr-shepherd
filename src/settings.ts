@@ -6,6 +6,7 @@
 //   "assistant": { "digestHour": 9, "workWindowDays": 14 }
 // }
 import { homedir } from "node:os";
+import { DEFAULT_MEMORY_DIR } from "./assistant-memory";
 
 export type Features = { prLeads: boolean; reviewRequests: boolean; assistant: boolean };
 
@@ -24,6 +25,8 @@ export type AssistantSettings = {
 	digestHour: number;
 	// How far back recent OpenCode sessions count as current work.
 	workWindowDays: number;
+	// Folder holding MEMORY.md and daily/YYYY-MM-DD.md for the assistant.
+	memoryDir: string;
 };
 
 export type Settings = { features: Features; reviewRequests: ReviewSettings; assistant: AssistantSettings };
@@ -67,6 +70,7 @@ export function settings(options: Options): Settings {
 		assistant: {
 			digestHour: count(assistant.digestHour, 9, 0, 23),
 			workWindowDays: count(assistant.workWindowDays, 14, 1, 90),
+			memoryDir: expand(typeof assistant.memoryDir === "string" && assistant.memoryDir.trim() ? assistant.memoryDir.trim() : DEFAULT_MEMORY_DIR),
 		},
 	};
 }

@@ -1211,11 +1211,15 @@ test("only PR agents see tell_assistant, and the assistant keeps normal shepherd
 	try {
 		expect(app.toolDescription("tell_assistant")!.length).toBeLessThan(200);
 		expect(Object.keys((await app.modelContext("socket", "build")).tools)).not.toContain("shepherd_tell_assistant");
-		expect(Object.keys((await app.modelContext("doc", "pr-lead")).tools)).toContain("shepherd_tell_assistant");
+		const lead = await app.modelContext("doc", "pr-lead");
+		expect(Object.keys(lead.tools)).toContain("shepherd_tell_assistant");
+		expect(lead.system.map((part) => part.text).join("\n")).not.toContain("## Assistant Memory");
 		const assistant = await app.modelContext("socket", "assistant");
 		expect(Object.keys(assistant.tools)).not.toContain("shepherd_tell_assistant");
 		expect(Object.keys(assistant.tools)).toContain("shepherd_send");
-		expect(assistant.system.map((part) => part.text).join("\n")).toBe("The user is Ada.");
+		const assistantSystem = assistant.system.map((part) => part.text).join("\n");
+		expect(assistantSystem).toContain("The user is Ada.");
+		expect(assistantSystem).toContain("## Assistant Memory");
 	} finally { await app.cleanup?.(); }
 });
 
