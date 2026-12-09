@@ -80,9 +80,9 @@ findings-based decision.
 
 When `reviewRequests.policyDir` is set, it holds Markdown rules with frontmatter
 `id`, `name`, `applies_to` (`review` or `voice`) and optional `paths` globs, in
-`rules/defaults/` and `rules/<repo>/`. Review rules go only to finders and the
-skeptic. Voice rules go only to the writer. The repo ships short neutral defaults
-for when the folder is missing.
+`rules/defaults/` and `rules/<repo>/`. Review rules go to the reviewer, finders,
+and skeptic. Voice rules go only to the reviewer. The repo ships short neutral
+defaults for when the folder is missing.
 
 ## Assistant
 

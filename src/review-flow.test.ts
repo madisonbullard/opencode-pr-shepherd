@@ -346,8 +346,8 @@ test("a missing agent file fails fast with the fix, starts nothing, and counts n
 	expect(app.errors).toHaveLength(1);
 	expect(app.errors[0]).toContain("Agent not found: pr-reviewer");
 	expect(decodeState(app.stored.get(key(1)))?.failed).toBeUndefined();
-	const stages = setup({ nodes: [], missingAgents: ["pr-review-writer", "pr-review-skeptic"] });
-	await expect(stages.executeStart({ pr: url(1) })).rejects.toThrow("pr-review-skeptic, pr-review-writer");
+	const stages = setup({ nodes: [], missingAgents: ["pr-review-finder", "pr-review-skeptic"] });
+	await expect(stages.executeStart({ pr: url(1) })).rejects.toThrow("pr-review-finder, pr-review-skeptic");
 });
 
 const aborted = () => new DOMException("The operation was aborted", "AbortError");
@@ -356,7 +356,7 @@ test("a transient agent lookup error is retried and the start goes on", async ()
 	const app = setup({ nodes: [], agentError: (_id, attempt) => (attempt < 3 ? aborted() : undefined) });
 	const result = await app.executeStart({ pr: url(1) });
 	expect(result.content).toContain("Started review session");
-	expect(app.agentTries.get("pr-reviewer")).toBe(3);
+	expect([...app.agentTries]).toEqual([["pr-reviewer", 3], ["pr-review-finder", 3], ["pr-review-skeptic", 3]]);
 	expect(app.created[0]).toMatchObject({ model: { providerID: "p", id: "m" } });
 	expect(app.calls.some((call) => call.startsWith("opencode api get /api/agent"))).toBe(false);
 });
@@ -368,8 +368,8 @@ test("when the plugin API keeps failing, the opencode command decides: found sta
 	expect(found.calls).toContain(`opencode api get /api/agent/pr-reviewer?directory=${encodeURIComponent(found.home)}`);
 	expect(found.created).toHaveLength(1);
 	expect(found.created[0]).toMatchObject({ model: { providerID: "q", id: "n" } });
-	const gone = setup({ nodes: [], agentError: () => aborted(), handler: (command, args) => { if (command === "opencode" && args[2]?.startsWith("/api/agent/pr-review-writer")) throw new Error("HTTP 404 Not Found"); if (command === "opencode" && args[2]?.startsWith("/api/agent/")) return "{}"; } });
-	await expect(gone.executeStart({ pr: url(1) })).rejects.toThrow("Agent not found: pr-review-writer.");
+	const gone = setup({ nodes: [], agentError: () => aborted(), handler: (command, args) => { if (command === "opencode" && args[2]?.startsWith("/api/agent/pr-review-skeptic")) throw new Error("HTTP 404 Not Found"); if (command === "opencode" && args[2]?.startsWith("/api/agent/")) return "{}"; } });
+	await expect(gone.executeStart({ pr: url(1) })).rejects.toThrow("Agent not found: pr-review-skeptic.");
 });
 
 test("a lookup that fails for another reason surfaces the real errors, starts nothing, and counts no failure", async () => {
@@ -386,7 +386,7 @@ test("a lookup that fails for another reason surfaces the real errors, starts no
 
 test("only the owner's normal top-level chat can start a review, for an open PR and with permission", async () => {
 	const app = setup({ nodes: [] });
-	for (const agent of ["pr-lead", "pr-advisor", "assistant", "pr-reviewer", "pr-review-finder", "pr-review-skeptic", "pr-review-writer"]) {
+	for (const agent of ["pr-lead", "pr-advisor", "assistant", "pr-reviewer", "pr-review-finder", "pr-review-skeptic"]) {
 		app.sessions.set(agent, { id: agent, agent });
 		await expect(app.executeStart({ pr: url(1) }, agent)).rejects.toThrow("normal top-level session");
 	}
@@ -543,7 +543,6 @@ const event = (agent: string, sessionID: string): Event => ({ agent, sessionID, 
 test("each review agent gets only its own rules and tools", async () => {
 	const app = await started();
 	app.stored.set("review-session/ses_1", { ...(app.stored.get("review-session/ses_1") as object), rules: { review: "REVIEW RULES", voice: "VOICE RULES" } });
-	for (const [agent, id] of [["pr-review-finder", "f"], ["pr-review-skeptic", "s"], ["pr-review-writer", "w"]]) app.child(id, agent);
 	const run = async (agent: string, id: string) => {
 		const input = event(agent, id);
 		expect(await app.flow.context(input as unknown as SessionContext)).toBe(true);
@@ -554,15 +553,12 @@ test("each review agent gets only its own rules and tools", async () => {
 	expect(reviewer.text).toContain("REVIEW RULES");
 	expect(reviewer.text).toContain("VOICE RULES");
 	for (const [agent, id] of [["pr-review-finder", "f"], ["pr-review-skeptic", "s"]]) {
+		app.child(id, agent);
 		const seen = await run(agent, id);
 		expect(seen.tools).toEqual(["shell", "read"]);
 		expect(seen.text).toContain("REVIEW RULES");
 		expect(seen.text).not.toContain("VOICE RULES");
 	}
-	const writer = await run("pr-review-writer", "w");
-	expect(writer.tools).toEqual([]);
-	expect(writer.text).toContain("VOICE RULES");
-	expect(writer.text).not.toContain("REVIEW RULES");
 	expect(await app.flow.context(event("build", "x") as unknown as SessionContext)).toBe(false);
 });
 

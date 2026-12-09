@@ -367,12 +367,12 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 							path: { type: "string" }, line: { type: "integer", minimum: 1 }, start_line: { type: "integer", minimum: 1 },
 							severity: { type: "string", enum: ["critical", "major", "minor", "nit"] },
 							confidence: { type: "string", enum: ["sure", "unsure"] },
-							title: { type: "string" }, body: { type: "string", description: "The writer's comment, unchanged" },
+							title: { type: "string" }, body: { type: "string", description: "The inline review comment" },
 						},
 						required: ["path", "line", "severity", "confidence", "title", "body"], additionalProperties: false,
 					},
 				},
-				summary: { type: "string", description: "The writer's short review summary, unchanged" },
+				summary: { type: "string", description: "The short review summary" },
 				scores: {
 					type: "object",
 					properties: Object.fromEntries(["completeness", "correctness", "robustness", "simplicity"].map((name) => [name, {
@@ -440,10 +440,9 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 	async function context(event: SessionContext): Promise<boolean> {
 		if (!REVIEW_AGENTS.includes(event.agent)) return false;
 		for (const name of Object.keys(event.tools)) if (name === "question" || (name.startsWith("shepherd_") && !allowed(event.agent).includes(name))) delete event.tools[name];
-		if (event.agent === "pr-review-writer") for (const name of Object.keys(event.tools)) delete event.tools[name];
 		const record = decodeRecord(await ctx.storage.get(`${SESSION}${await deps.root(event.sessionID).catch(() => event.sessionID)}`));
-		if (event.agent !== "pr-review-writer" && record?.rules.review) event.system.push({ type: "text", text: `Review rules for this PR:\n\n${record.rules.review}` });
-		if ((event.agent === REVIEWER || event.agent === "pr-review-writer") && record?.rules.voice) event.system.push({ type: "text", text: `Voice rules for this PR:\n\n${record.rules.voice}` });
+		if (record?.rules.review) event.system.push({ type: "text", text: `Review rules for this PR:\n\n${record.rules.review}` });
+		if (event.agent === REVIEWER && record?.rules.voice) event.system.push({ type: "text", text: `Voice rules for this PR:\n\n${record.rules.voice}` });
 		return true;
 	}
 

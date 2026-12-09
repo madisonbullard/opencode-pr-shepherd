@@ -1156,8 +1156,6 @@ test("review agents get no PR lead origin rules, and a reviewer cannot ask or pu
 		expect(reviewer.tools).not.toHaveProperty("plannotator_inbox");
 		expect(reviewer.tools).not.toHaveProperty("question");
 		expect(reviewer.tools).not.toHaveProperty("shepherd_send");
-		const writer = await app.modelContext("socket", "pr-review-writer");
-		expect(Object.keys(writer.tools)).toEqual([]);
 		app.stored.set("review-session/socket", { run: { owner: "acme", repo: "docs", number: 1, url: entries[0].pr.url, title: "", head: "a".repeat(40), base: "b".repeat(40), dryRun: false }, rules: { review: "", voice: "" } });
 		const read: PermissionEvent = { sessionID: "socket" as PermissionEvent["sessionID"], action: "read", effect: "ask", resources: ["a.ts"] };
 		for (const hook of app.hooks) await hook(read);
@@ -1208,7 +1206,7 @@ test("a pr-reviewer can tell the assistant; its stage agents cannot", async () =
 		const [event] = [...app.stored].filter(([key]) => key.startsWith("assistant/inbox/")).map(([, value]) => value);
 		expect(event).toMatchObject({ source: "pr-reviewer", kind: "understanding_change", repo: "acme/docs" });
 		expect(Object.keys((await app.modelContext("socket", "pr-reviewer")).tools)).toContain("shepherd_tell_assistant");
-		for (const agent of ["pr-review-finder", "pr-review-skeptic", "pr-review-writer"]) expect(Object.keys((await app.modelContext("socket", agent)).tools)).not.toContain("shepherd_tell_assistant");
+		for (const agent of ["pr-review-finder", "pr-review-skeptic"]) expect(Object.keys((await app.modelContext("socket", agent)).tools)).not.toContain("shepherd_tell_assistant");
 	} finally { await app.cleanup?.(); }
 });
 

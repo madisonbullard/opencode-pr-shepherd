@@ -32,7 +32,7 @@ or `live` to permit posting reviews to GitHub. Use `opencode models` to find
 model IDs. If you do not use OpenRouter, choose an available model for the
 lead. An ID without `#variant` uses the model's default reasoning.
 
-Setup adds the local plugin and links its seven agent definitions into
+Setup adds the local plugin and links its six agent definitions into
 OpenCode's `agents/` directory. Keep the checkout in place. It preserves
 unrelated settings and JSONC comments. It looks in `OPENCODE_CONFIG_DIR`,
 then `$XDG_CONFIG_HOME/opencode`, then `~/.config/opencode`. Use `--config`
@@ -44,6 +44,9 @@ custom agent files.
 When upgrading from the separate planner workflow, remove any old
 Shepherd-managed `agents/pr-planner.md` link and `pr-planner` model pin from
 OpenCode config. Existing leads can continue with their saved advisor rounds.
+
+If an earlier setup installed `agents/pr-review-writer.md`, remove that old
+Shepherd-managed link and any `pr-review-writer` model pin from OpenCode config.
 
 ### Prefill answers or run without prompts
 
@@ -155,7 +158,7 @@ It returns the review session ID. For a dry run it also returns the report path.
 The one-review-per-PR rule holds: if a review already runs for the PR, the tool
 refuses. A manual start ignores the failure limit for a head.
 
-Before any start, the plugin checks that the four review agents exist. OpenCode
+Before any start, the plugin checks that the three review agents exist. OpenCode
 loads agent files when it starts, so a file linked later is missing until you
 restart it. Only a real "agent not found" answer counts as missing. A timeout or
 abort is tried three times, then checked with `opencode api get /api/agent/<id>`.
@@ -167,10 +170,9 @@ clone or session is made, and the attempt does not count as a failure.
 
 | Agent               | Role                                                                    |
 | ------------------- | ----------------------------------------------------------------------- |
-| `pr-reviewer`       | Reviews directly or delegates, chooses the verdict, and calls the post tool. |
+| `pr-reviewer`       | Reviews directly or delegates, chooses the verdict, writes the summary and comments, and calls the post tool. |
 | `pr-review-finder`  | 2 or 3 in parallel. Each looks at 1 to 3 focus areas that the reviewer picks from the risk of the diff. Reports findings with code evidence, as `sure` or `unsure`. |
 | `pr-review-skeptic` | Tries to disprove every candidate from the code. Returns `stands`, `refuted`, or `downgrade`. |
-| `pr-review-writer`  | Has no tools. Available to turn kept findings into short comments. The default reviewer writes its own. |
 
 All review work is read-only, and only the reviewer can delegate. The reviewer
 raises evidence-backed concerns about the changed code. For a material design
@@ -230,9 +232,9 @@ review and voice rules:
 Each file is Markdown with frontmatter: `id`, `name`, `applies_to` (`review` or
 `voice`), and optional `paths` globs. A rule with `paths` applies only when the PR
 changes a matching file. A rule in `rules/<repo>/` replaces a default with the
-same `id`. Review rules go only to finders and the skeptic. Voice rules go only to
-the writer. The plugin adds them to those agents' context, so the reviewer never
-passes them along. If the folder has no rules of one kind, or no folder is set,
+same `id`. The plugin adds review rules to the reviewer, finders, and skeptic.
+Only the reviewer receives voice rules and uses them to write the summary and
+comments. If the folder has no rules of one kind, or no folder is set,
 the short neutral rules in `policy/defaults/` apply. Keep private rules out of
 this repository.
 

@@ -36,7 +36,7 @@ test("previews and installs the full setup; reruns have no changes", () => {
 	];
 	const preview = run("--dry-run", ...args);
 	expect(preview.exitCode).toBe(0);
-	expect(JSON.parse(preview.stdout.toString())).toMatchObject({ applied: false, files: { length: 9 } });
+	expect(JSON.parse(preview.stdout.toString())).toMatchObject({ applied: false, files: { length: 8 } });
 	expect(existsSync(config)).toBe(false);
 	expect(existsSync(join(dir, "agents"))).toBe(false);
 
@@ -150,7 +150,7 @@ test("defaults to no review requests and refuses to overwrite custom agents", ()
 
 test("agent definitions leave model selection to OpenCode config", () => {
 	const builtIn = new URL("../agents/", import.meta.url);
-	for (const agent of ["pr-lead", "pr-advisor", "pr-reviewer", "pr-review-finder", "pr-review-skeptic", "pr-review-writer", "assistant"]) {
+	for (const agent of ["pr-lead", "pr-advisor", "pr-reviewer", "pr-review-finder", "pr-review-skeptic", "assistant"]) {
 		const frontmatter = readFileSync(new URL(`${agent}.md`, builtIn), "utf8").split(/^---\r?$/m, 3)[1];
 		expect(frontmatter).toBeDefined();
 		expect(frontmatter).not.toMatch(/^(model|variant):/m);

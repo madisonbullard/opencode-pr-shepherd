@@ -3,8 +3,7 @@ import { label, segments, words } from "./core";
 import { MAX_RETRIES, retryAt, type ProviderFailure } from "./provider-retry";
 
 export const REVIEWER = "pr-reviewer";
-export const REVIEW_CHILDREN = ["pr-review-finder", "pr-review-skeptic", "pr-review-writer"] as const;
-export const REVIEW_AGENTS: readonly string[] = [REVIEWER, ...REVIEW_CHILDREN];
+export const REVIEW_AGENTS: readonly string[] = [REVIEWER, "pr-review-finder", "pr-review-skeptic"];
 export const SEARCH = "is:pr is:open draft:false user-review-requested:@me";
 export const STATE = "review-request/";
 export const SESSION = "review-session/";
