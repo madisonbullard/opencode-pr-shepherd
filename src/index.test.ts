@@ -152,6 +152,7 @@ async function harness(options: Options = {}) {
 	return {
 		leadActivity,
 		toolDescription(name: string) { return tools.get(name)?.description; },
+		toolInput(name: string) { return tools.get(name)?.input; },
 		addAdvisor(id: string) { sessions.push({ id, title: id, agent: "pr-advisor", parentID: "doc", time: { created: Date.now() }, location: { directory: options.sessionDirectory ?? state } }); },
 		sent, created, deletedSessions, hooks, removed, renamed, sessionHooks, stored, assertions, denyPermission(action: string) { deniedAction = action; },
 		async before(tool: string, input: unknown, sessionID: string, agent?: string) {
@@ -1116,6 +1117,18 @@ test("turning off review requests removes the tool and the GitHub search", async
 		expect(app.toolDescription("review_request_post")).toBeUndefined();
 		expect(tools.gh()).not.toContain("user-review-requested");
 	} finally { await app.cleanup?.(); tools.restore(); }
+});
+
+test("the review post tool advertises an optional explicit verdict", async () => {
+	const app = await harness({ reviews: true });
+	try {
+		const input = app.toolInput("review_request_post");
+		expect(input).toMatchObject({
+			properties: { verdict: { type: "string", enum: ["APPROVE", "COMMENT", "REQUEST_CHANGES"] } },
+			required: ["head", "base", "findings", "summary", "scores"],
+			additionalProperties: false,
+		});
+	} finally { await app.cleanup?.(); }
 });
 
 test("turning off PR leads removes tracking, takeover, origin rules, and lead polling", async () => {
