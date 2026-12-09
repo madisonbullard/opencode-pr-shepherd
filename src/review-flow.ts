@@ -435,14 +435,14 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 		},
 	};
 
-	// The review agents get no user questions or lifecycle tools. Each child sees only its own rules.
+	// The review agents get no user questions or lifecycle tools.
 	async function context(event: SessionContext): Promise<boolean> {
 		if (!REVIEW_AGENTS.includes(event.agent)) return false;
 		for (const name of Object.keys(event.tools)) if (name === "question" || (name.startsWith("shepherd_") && !allowed(event.agent).includes(name))) delete event.tools[name];
 		if (event.agent === "pr-review-writer") for (const name of Object.keys(event.tools)) delete event.tools[name];
 		const record = decodeRecord(await ctx.storage.get(`${SESSION}${await deps.root(event.sessionID).catch(() => event.sessionID)}`));
-		const rules = event.agent === "pr-review-writer" ? record?.rules.voice : event.agent === REVIEWER ? undefined : record?.rules.review;
-		if (rules) event.system.push({ type: "text", text: `${event.agent === "pr-review-writer" ? "Voice rules" : "Review rules"} for this PR:\n\n${rules}` });
+		if (event.agent !== "pr-review-writer" && record?.rules.review) event.system.push({ type: "text", text: `Review rules for this PR:\n\n${record.rules.review}` });
+		if ((event.agent === REVIEWER || event.agent === "pr-review-writer") && record?.rules.voice) event.system.push({ type: "text", text: `Voice rules for this PR:\n\n${record.rules.voice}` });
 		return true;
 	}
 

@@ -537,7 +537,8 @@ test("each review agent gets only its own rules and tools", async () => {
 	};
 	const reviewer = await run("pr-reviewer", "ses_1");
 	expect(reviewer.tools).toEqual(["shell", "read", "shepherd_review_request_post", "shepherd_tell_assistant"]);
-	expect(reviewer.text).toBe("");
+	expect(reviewer.text).toContain("REVIEW RULES");
+	expect(reviewer.text).toContain("VOICE RULES");
 	for (const [agent, id] of [["pr-review-finder", "f"], ["pr-review-skeptic", "s"]]) {
 		const seen = await run(agent, id);
 		expect(seen.tools).toEqual(["shell", "read"]);

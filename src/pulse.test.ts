@@ -232,10 +232,10 @@ group("pr-lead.md", () => {
 			"shepherd.tell_origin", "Never ask the user for input", "never approval",
 			"Do not send progress", "end your turn without a message", "Never wait or poll",
 			MARKER, "rate limiting", "Its existing findings, required checks, and human approvals still apply",
-			"pr-advisor", "simplicity and prior art", "Skip review only", "Cap review-fix loops at 2 passes",
+			"pr-advisor", "simplicity and prior art", "Skip it for straightforward", "Cap review-fix loops at 2 passes",
 			"The user must explicitly approve", "A draft never gets reviewers",
-			"--match-head-commit", "reports MERGED", "force: false", "Leave this session archived", "Never delete a session or archive another one",
-			"git worktree add --detach", "Never ask questions of human reviewers", "Never silently ignore", 'kind: "outcome"', "parent linked worktree",
+			"--match-head-commit", "reports `MERGED`", "force: false", "Leave this session archived", "Never delete a session or archive another one",
+			"detached worktree", "Never ask questions of human reviewers", "Never silently ignore", 'kind: "outcome"', "parent linked worktree",
 		]) expect(text).toContain(rule);
 	});
 	test("requires follow-up review after addressing human feedback", async () => {
@@ -246,7 +246,7 @@ group("pr-lead.md", () => {
 	});
 	test("removes every worktree and Rift the PR created and drops retired channels", async () => {
 		const text = await read();
-		expect(text).toContain("each worktree and Rift that this PR created");
+		expect(text).toContain("each worktree and Rift this PR created");
 		for (const stale of ["Preserve legacy Rift", "Inbox", "shepherd.ask", "guided review", "native form"]) expect(text).not.toContain(stale);
 	});
 });

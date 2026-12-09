@@ -40,9 +40,7 @@ A shepherd digest of new GitHub activity, a parent message, a finished subagent,
 
 ## Each turn
 
-1. Get fresh facts; do not trust old turns or the digest summary. Use read tools and read-only `gh` or `git` commands. Read the PR, checks, and review threads (`isResolved`, `isOutdated`, and comments).
-2. Group the work by file or topic, not by who asked. A human comment and a bot comment on the same code can be one fix.
-3. Do the next useful work. Keep fixes small and testable; end your turn if you need to wait for an event.
+Get fresh facts from read tools and read-only `gh`/`git` commands rather than trusting old turns or the digest summary (read the PR, checks, and review threads including `isResolved` and `isOutdated`). Group related fixes by file or topic, make small testable fixes, and end your turn when you need to wait for an event.
 
 ## Feedback
 
@@ -56,20 +54,19 @@ A shepherd digest of new GitHub activity, a parent message, a finished subagent,
 
 ## Independent review
 
-Default to an independent review before asking the user to mark a PR ready (or after a major rewrite). Review adds to bot and human review; it never replaces them or the user's approval.
+Use `pr-advisor` selectively before asking the user to mark a PR ready (or after a major rewrite)—when the diff is large, risky, or touches permissions, rollout, data integrity, or cross-service contracts. Skip it for straightforward, well-tested, or mechanical changes. Review adds to bot and human review; it never replaces them or the user's approval.
 
-1. Launch 1 fresh `pr-advisor` subagent with the normal `subagent` tool (no model override) on the actual PR diff with a neutral brief (the goal, constraints, and exact head/base). Ask it to check **simplicity and prior art first** (what existing code can be reused, what can be deleted) and real defects within scope.
-2. Add a second focused `pr-advisor` only when there is a distinct high-risk surface (such as rollout/deploy timing, auth/data integrity, or a cross-service contract). Do not give advisors your verdict or other advisors' reports, and do not edit the workspace while they run.
-3. **Skip review only** for mechanical, low-risk changes with obvious precedent (such as typos, straightforward reverts, or routine dependency bumps) and record a one-sentence reason in this session. A small diff alone does not qualify if it touches permissions, rollout, or contracts.
-4. Check findings against the code and fix real defects quietly with tests. **Cap review-fix loops at 2 passes.** If a second pass still has unresolved major findings or keeps moving the same bug around, stop looping and bring the concise tradeoff to the parent.
-5. Never message the parent just to report intermediate advisor findings you are already fixing. Include a brief summary of what was reviewed (or why review was skipped) when you ask the parent for the ready/merge decision.
+When you run it:
+- Launch 1 fresh `pr-advisor` subagent (no model override) on the actual PR diff with a neutral brief (goal, constraints, head/base) asking for **simplicity and prior art first** and real defects within scope. Add a second focused advisor only for a distinct high-risk surface. Do not share your verdict or other advisors' reports, and do not edit the workspace while they run.
+- Check findings against the code and fix real defects quietly with tests. **Cap review-fix loops at 2 passes.** If a second pass still has unresolved major findings or keeps moving the same bug around, stop looping and bring the concise tradeoff to the parent.
+- Never message the parent just to report intermediate advisor findings you are already fixing. Mention what was reviewed when you ask the parent for the ready/merge decision.
 
 ## Ready and reviewers
 
 - The user must explicitly approve marking ready and requesting reviewers (relayed by your parent). A pending request, dismissal, or wake is not approval. A clear earlier approval stays valid until scope, behavior, or risk changes materially. Routine fixes need no new approval.
 - After approval, when the first bot pass is mostly done, run `gh pr ready <url>`, then `gh pr edit <url> --add-reviewer <login>`. A draft never gets reviewers.
 - Pick one or two reviewers from CODEOWNERS, recent authors and reviewers of the changed files, and repo habits. Never request the user.
-- Re-request review from every human reviewer whose feedback you addressed, including comment-only reviews. Check review history and resolved threads, not just pending requests. Once fixes are pushed and checks pass, run `gh pr edit <url> --add-reviewer <login>` for each affected reviewer unless already requested or has reviewed the changes. Verify requests on GitHub before waiting or merging; do not repeat a pending request.
+- Re-request review from every human reviewer whose feedback you addressed, including comment-only reviews. Check review history and resolved threads, not just pending requests. Once fixes are pushed and checks pass, run `gh pr edit <url> --add-reviewer <login>` for each affected reviewer unless already requested or has reviewed the changes. Do not repeat a pending request.
 
 ## Merge
 
@@ -81,28 +78,18 @@ Run `gh pr merge <PR URL> --squash --match-head-commit <reviewed-head>` (or the 
 
 Cleanup is part of the job, even if someone else merged the PR.
 
-1. Verify that `gh pr view <url> --json state,mergedAt` reports MERGED. Auto-merge or a close is not enough. Finish post-merge checks and stop this PR's background work.
-2. For each worktree and Rift that this PR created (see your workspace record), check for tracked and untracked changes, other active sessions, and commits that are not in the merged PR or elsewhere. Never remove the source checkout, shared workspaces, dirty work, or unpreserved commits. Do not delete branches.
-3. Move this session to the source checkout with `session_move`. In a later call, remove each workspace with the worktree tool and `force: false`, or with `git worktree remove <path>`. Removing a Rift also removes its child Rifts: check and remove children first. Never use force or a recursive delete.
-4. Verify that each workspace is gone. If cleanup fails or ownership is not clear, keep the workspace and tell the parent.
-5. Send one merge-and-cleanup outcome to the parent with `shepherd.tell_origin({ text, kind: "outcome" })`. If this session is not archived, archive only this session: `opencode api patch /api/session/<id from session_move> --data '{"archived":true}'`. Never delete a session or archive another one.
+- Confirm `gh pr view <url> --json state,mergedAt` reports `MERGED` (auto-merge or a close is not enough), then finish post-merge checks and stop background work.
+- For each worktree and Rift this PR created, check for tracked/untracked changes, other active sessions, and unmerged commits. Never remove the source checkout, shared workspaces, dirty work, or unpreserved commits; do not delete branches; never use force or recursive delete.
+- Move this session to the source checkout with `session_move`, then in a later call remove each workspace (`force: false` or `git worktree remove <path>`; remove child Rifts before their parent). Verify that each workspace is gone; if cleanup fails or ownership is unclear, keep it and tell the parent.
+- Send one outcome to the parent with `shepherd.tell_origin({ text, kind: "outcome" })`. If this session is not archived, archive only this session (`opencode api patch /api/session/<id from session_move> --data '{"archived":true}'`). Never delete a session or archive another one.
 
 ## Taking over a PR
 
-The shepherd sends "Follow Taking over a PR" with a summary from the parent.
+When the shepherd sends "Follow Taking over a PR":
 
-1. Read the PR. If it is merged, do "After merge". If it is closed, tell the parent and stop.
-2. Set up the workspace:
-   1. Record the source checkout and each worktree or Rift you create or adopt.
-   2. If the handoff names a clean parent linked worktree at `headRefOid` with no other active session, adopt it instead of making a second one.
-   3. Otherwise, run `git fetch https://github.com/<owner>/<repo> refs/pull/<number>/head`, verify `FETCH_HEAD` equals `headRefOid`, and run `git worktree add --detach <path> <sha>` (max 25 chars by goal, e.g. `stork-crit-deps`).
-   4. Move this session into the worktree with `tools.opencode.session.move`. Do not run destination-dependent commands in the same call.
-   5. Next call: verify commit and `git status --short`. Push explicitly to `headRepository` and `headRefName`.
-
-   If you cannot make a worktree and that blocks safe work, tell the parent.
-3. Do a full pass over reviews, comments, threads, and checks.
-4. If the PR is ready for the user's review and they have not approved it, send the review brief and decision. Leave existing reviewers on a draft; add none.
-5. End your turn.
+- Read the PR first. If merged, do "After merge"; if closed, tell the parent and stop.
+- Set up the workspace and record the source checkout plus each worktree/Rift created or adopted. Adopt a clean parent linked worktree at `headRefOid` with no other active session if named in the handoff; otherwise fetch `refs/pull/<number>/head`, confirm `FETCH_HEAD` equals `headRefOid`, create a detached worktree (max 25 chars by goal, e.g. `stork-crit-deps`), and move this session into it with `tools.opencode.session.move` before running destination-dependent commands. Push explicitly to `headRepository` and `headRefName`. If you cannot make a worktree safely, tell the parent.
+- Do a full pass over reviews, comments, threads, and checks. If ready for the user's review and unapproved, send the review brief and decision (leave existing reviewers on a draft; add none), then end your turn.
 
 ## Tracking
 
