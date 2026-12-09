@@ -143,6 +143,15 @@ test("an unsure finding is at most minor; the error says how to fix it", () => {
 	expect(parseReview(input([finding({ confidence: "unsure", severity: "minor" }), finding({ confidence: "unsure", severity: "nit", line: 3 })])).findings).toHaveLength(2);
 });
 
+test("an explicit verdict cannot bypass the evidence needed to request changes or hide a confirmed blocker", () => {
+	expect(() => parseReview({ ...input(), verdict: "LGTM" })).toThrow(/verdict/);
+	expect(() => parseReview({ ...input([finding({ severity: "minor", confidence: "unsure" })]), verdict: "REQUEST_CHANGES" })).toThrow(/sure.*major.*critical/);
+	for (const verdict of ["APPROVE", "COMMENT"]) {
+		expect(() => parseReview({ ...input([finding()]), verdict })).toThrow("REQUEST_CHANGES");
+	}
+	expect(parseReview({ ...input([finding()]), verdict: "REQUEST_CHANGES" }).verdict).toBe("REQUEST_CHANGES");
+});
+
 test("diff lines are the new-side lines in a patch's hunks", () => {
 	const patch = "@@ -1,3 +1,4 @@ fn\n keep\n+added\n-removed\n keep2\n\\ No newline at end of file\n@@ -20,2 +30,2 @@\n a\n+b";
 	expect([...diffLines(patch)]).toEqual([1, 2, 3, 30, 31]);

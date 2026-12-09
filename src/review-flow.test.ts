@@ -472,6 +472,20 @@ test("a clean review approves; minor findings and nits approve with inline comme
 	})]);
 });
 
+test("an explicit COMMENT posts a question without approving, with or without inline findings", async () => {
+	for (const findings of [[], [finding({ severity: "minor", confidence: "unsure", body: "Should exports include archived items?" })]]) {
+		const app = await started();
+		const summary = "Should exports include archived items?";
+		const submission = { ...review(findings), verdict: "COMMENT", summary };
+		const result = await app.execute(submission, "ses_1");
+		expect(result.content).toContain("Posted a COMMENT review");
+		expect(app.payloads[0]).toMatchObject({ event: "COMMENT", body: expect.stringContaining(summary) });
+		expect(app.payloads[0].comments ?? []).toHaveLength(findings.length);
+		expect(decodeState(app.stored.get(key(1)))?.reviewed).toBe(sha("a"));
+		expect([...app.stored.keys()].some((key) => key.startsWith("assistant/inbox/"))).toBe(false);
+	}
+});
+
 test("a moved head refreshes the round in place and rejects the old submission", async () => {
 	const moved = await started();
 	moved.state.head = sha("c");

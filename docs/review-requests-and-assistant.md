@@ -16,9 +16,9 @@ appends an `AssistantEvent`. The assistant feature reads, delivers and removes i
 
 ### Goal
 
-Post reviews that a careful senior teammate would post. The main rule: do not ask
-the author for more work unless the PR is wrong without it. "No comments" is a
-normal, common result.
+Post reviews that a careful senior teammate would post. Focus on real problems,
+material design costs, and questions that affect approval. No findings is a
+normal result.
 
 ### Trigger
 
@@ -40,55 +40,40 @@ Each review is a new archived session with the `pr-reviewer` agent, in a new
 detached Git worktree at the PR head (read-only work). The prompt gives the PR URL,
 head SHA, base SHA, the last reviewed SHA (or none), and the policy folder path.
 
-The `pr-reviewer` runs these stages. Each stage is a separate child session so one
-stage's instructions cannot bend another's.
+The `pr-reviewer` reviews small diffs directly. For larger diffs it delegates
+focused areas to two or three `pr-review-finder` children and can have a
+`pr-review-skeptic` try to refute candidate findings. It grounds its findings
+in what changed, checks existing guards and viable alternatives to material
+design burdens, and reads relevant comments and replies in full before relying
+on them. Linked issue or project context is useful when it clarifies an
+important question. The reviewer writes the short summary and inline comments,
+merges findings with the same root cause, and skips concerns already raised
+in open threads.
 
-1. **Find.** 2 or 3 independent `pr-review-finder` children. The reviewer gives each
-   1 to 3 focus areas chosen from the risk of this diff (for example data integrity
-   for a migration, concurrency for a worker). There is no required list of areas.
-   Finders report only findings with code evidence: file and line they read, what
-   goes wrong, and to whom. Each finding is `sure` (the code shows the problem and
-   its effect) or `unsure` (it depends on something the finder cannot see). Any
-   concern a finder mentions must be a finding or a dismissed concern with a reason.
-2. **Refute.** One `pr-review-skeptic` child gets every candidate and tries to
-   disprove each from the code: existing guards, types, callers, framework
-   defaults, the PR description. It returns `stands`, `refuted` or `downgrade`
-   for each, with evidence.
-3. **Ask gate.** The reviewer keeps a finding only when all are true:
-   - It is about lines this PR changed (or a break those lines cause elsewhere).
-   - There is a concrete path to a wrong result, data loss, a security hole, a
-     broken contract, or the PR not doing what it says. "Could", "might" or
-     "in the future" is not a path.
-   - No existing guard already covers it.
-   - The fix costs less than the harm.
-   - It is not one of these: more validation of input that is already checked,
-     try/catch or null checks on paths that cannot fail, "add tests", "add
-     logging or metrics", naming, docs, style, refactors, old debt the PR did not
-     touch, or callers that do not exist yet.
-   Merge findings with the same root cause. Drop findings that a person or another
-   bot already raised in an open thread on this PR.
-4. **Write.** One `pr-review-writer` child with no tools gets the kept findings
-   (possibly empty), the verdict direction, and the voice rules. It writes the
-   short review summary and each inline comment in natural teammate voice. Sure
-   findings are stated, unsure findings are asked as real questions. It cannot
-   drop, add, or change findings or severity.
-5. **Post.** The reviewer calls `shepherd.review_request_post`.
+### Verdict rules
 
-### Verdict rules (enforced by `shepherd.review_request_post`, not by the prompt)
+The reviewer sends its verdict to `shepherd.review_request_post`:
 
-- `REQUEST_CHANGES` only when at least one kept finding is `sure` with severity
-  `major` or `critical`.
-- `COMMENT` when every kept finding is either `unsure` or below `major`.
-- `APPROVE` when no finding is kept.
-- Before posting, the tool checks the PR head is still the reviewed SHA and the
-  PR is still open. Otherwise it refuses, and the next pulse reviews again.
+- `REQUEST_CHANGES` when a kept `sure` finding is `major` or `critical`.
+- `COMMENT` when intent, design, or evidence is too uncertain to approve and
+  there is no confirmed blocker. The review may consist of a summary alone.
+- `APPROVE` when the evidence supports approval, including with nonblocking
+  minor findings or nits.
+
+The tool requires `REQUEST_CHANGES` if and only if there is a `sure` `major`
+or `critical` finding. Older submissions that omit the verdict use the legacy
+findings-based decision.
+
+- Before posting, the tool checks that the PR is open and both head and base
+  still match the reviewed SHAs. A new revision is reviewed in the same session.
 - The GitHub review body ends with a short `_AI-assisted review_` footer. The
   1-to-10 scorecard is kept in local dry-run reports only.
 - In `dryRun` mode the tool writes the full review (body, comments, verdict) to
   `~/.local/state/pr-shepherd/review-requests/<owner>-<repo>-<number>-<sha>.md`
   and posts nothing.
-- The tool records the reviewed head in storage and appends an assistant event
-  (`kind: review_finished`, urgency `digest`, with changed paths).
+- The tool records the reviewed head in storage. On `REQUEST_CHANGES`, it
+  notifies the assistant (`review_posted` for a live post, `review_finished` for
+  a dry run).
 - The `pr-reviewer` agent may not write to GitHub any other way.
 
 ### Policy folder

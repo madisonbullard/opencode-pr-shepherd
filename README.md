@@ -167,40 +167,38 @@ clone or session is made, and the attempt does not count as a failure.
 
 | Agent               | Role                                                                    |
 | ------------------- | ----------------------------------------------------------------------- |
-| `pr-reviewer`       | Runs the stages, applies the ask gate, calls the post tool.             |
+| `pr-reviewer`       | Reviews directly or delegates, chooses the verdict, and calls the post tool. |
 | `pr-review-finder`  | 2 or 3 in parallel. Each looks at 1 to 3 focus areas that the reviewer picks from the risk of the diff. Reports findings with code evidence, as `sure` or `unsure`. |
 | `pr-review-skeptic` | Tries to disprove every candidate from the code. Returns `stands`, `refuted`, or `downgrade`. |
-| `pr-review-writer`  | Has no tools. Turns kept findings into comments of one to three short sentences. Cannot drop, add, or change findings. |
+| `pr-review-writer`  | Has no tools. Available to turn kept findings into short comments. The default reviewer writes its own. |
 
-All are read-only and cannot start other agents (only the reviewer starts its
-three children). Each stage is a separate child session, so one stage's
-instructions cannot bend another's. The reviewer keeps a finding only when it
-passes the ask gate in `agents/pr-reviewer.md`: it concerns changed lines, has a
-concrete path to harm, has no existing guard, costs less to fix than the harm,
-and is not on the never-ask list (extra validation, needless try/catch, "add
-tests", logging, naming, docs, style, refactors, old debt, code for callers that
-do not exist yet).
+All review work is read-only, and only the reviewer can delegate. The reviewer
+raises evidence-backed concerns about the changed code. For a material design
+burden, it checks whether an existing API, owner, or pattern can meet the same
+requirements at lower cost. It consults linked issues or project decisions when
+doing so would clarify a material question.
 
 ### The post tool and the verdict
 
 `shepherd.review_request_post` works only from a `pr-reviewer` session that the
-plugin started. The agent sends findings (path, line, optional start line,
-severity, confidence, title, body), a summary, and four scores from 1 to 10 with
-reasons. An `unsure` finding can be at most `minor`: the tool rejects an unsure
-`major` or `critical` finding. The agent sends no verdict. The tool computes it:
+plugin started. The agent sends a verdict, findings (path, line, optional start
+line, severity, confidence, title, body), a summary, and four scores from 1 to 10
+with reasons. An `unsure` finding can be at most `minor`.
 
-- `REQUEST_CHANGES` when at least one finding is `major` or `critical`.
-- `APPROVE` when all findings are `minor` or `nit`, or there are no findings. The
-  review includes any comments alongside the approval.
+- `REQUEST_CHANGES` requires a `sure` `major` or `critical` finding. With such a
+  finding, this is the only accepted verdict.
+- `COMMENT` leaves approval open when a material question about intent, design,
+  or evidence remains, even if there are no inline findings.
+- `APPROVE` can include nonblocking minor findings or nits.
 
-Before it posts, the tool checks that the PR is open and the head is still the
-reviewed commit. If not, it refuses and the next pulse reviews again. It posts
-one review with `commit_id` and inline comments. A comment on a line outside the
-diff goes into the review body. If GitHub rejects the inline comments, the tool
-posts the review again with all comments in the body. The body ends with the
-scorecard and a one-line footer that says the review is automated. A hidden
-marker with the head SHA keeps retries from posting twice. The tool then saves
-the reviewed head and adds a `review_finished` event for the assistant.
+Submissions from older prompts can omit the verdict and keep the
+findings-based behavior. Before posting, the tool checks that the PR is open
+and the head and base still match the reviewed commits. It posts one review with
+`commit_id` and inline comments, moving comments outside the diff or rejected
+by GitHub into the review body. The body ends with an `_AI-assisted review_`
+footer and a hidden head marker to prevent duplicate posts. The scorecard is
+local to dry-run reports. The tool saves the reviewed head and notifies the
+assistant on `REQUEST_CHANGES`.
 
 A `pr-reviewer` also calls `shepherd.tell_assistant` when the PR changes a
 contract, data model, or runtime behavior that other teams rely on.

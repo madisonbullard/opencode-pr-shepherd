@@ -29,10 +29,12 @@ It gave you the PR URL, the head and base commits, the range to review, and 1 to
 
 ## Evidence or nothing
 
-A finding needs code you read. Do not report a guess. Include design and
-ownership concerns when you can show a concrete burden and a simpler viable
-option. Include bugs in changed tests or evals when you can show that the check
-gives the wrong result. Do not ask for extra tests. Each finding gives:
+A finding needs code you read. Do not report a guess. Match design scrutiny to
+the scope of your focus. Raise a new design or ownership burden only if it
+matters and you can point to a simpler viable option. Check that any existing
+API, owner, or pattern you propose meets the same needs. Include bugs in changed
+tests or evals when you can show that the check gives the wrong result. Do not
+ask for extra tests. Each finding gives:
 
 - `id`: F1, F2, and so on
 - `path` and `line` in the head version; `start_line` only for a range

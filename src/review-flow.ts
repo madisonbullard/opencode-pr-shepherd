@@ -12,7 +12,7 @@ import { idlePath, parseProviderFailure } from "./provider-retry";
 import { loadRules } from "./review-policy";
 import {
 	afterEnd, clonePath, failure, decodeState, inOrgs, MARKER, parseReview, parseSearch, pick, prKey, renderReport, renderReview, REVIEW_AGENTS, REVIEWER,
-	reviewerWrite, reviewTask, reportPath, searchQuery, SESSION, settle, STATE, diffLines, wantsReview, worktreePath,
+	reviewerWrite, reviewTask, reportPath, searchQuery, SESSION, settle, STATE, VERDICTS, diffLines, wantsReview, worktreePath,
 	type Candidate, type Review, type Run, type State,
 } from "./review-requests";
 import type { ReviewSettings } from "./settings";
@@ -358,8 +358,9 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 			properties: {
 				head: { type: "string", description: "Full SHA of the head reviewed" },
 				base: { type: "string", description: "Full SHA of the base reviewed" },
+				verdict: { type: "string", enum: [...VERDICTS], description: "Choose APPROVE when satisfied, COMMENT when a material question remains, or REQUEST_CHANGES for a sure major or critical finding. Older submissions may omit this." },
 				findings: {
-					type: "array", maxItems: 20, description: "Kept findings only. Empty means no comments.",
+					type: "array", maxItems: 20, description: "Kept findings only. Empty means no inline findings.",
 					items: {
 						type: "object",
 						properties: {
