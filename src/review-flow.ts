@@ -381,7 +381,7 @@ export function reviewRequests(ctx: Plugin.Context, cfg: ReviewSettings, deps: D
 					required: ["completeness", "correctness", "robustness", "simplicity"], additionalProperties: false,
 				},
 			},
-			required: ["head", "base", "findings", "summary", "scores"], additionalProperties: false,
+			required: ["head", "base", "findings", "summary"], additionalProperties: false,
 		},
 		options: { namespace: "shepherd", codemode: false },
 		async execute(input, context) {

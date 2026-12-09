@@ -115,8 +115,9 @@ const score = (value = 8) => ({ score: value, reason: "Reason." });
 const input = (findings: object[] = []) => ({ findings, summary: "Looks fine.", scores: { completeness: score(), correctness: score(), robustness: score(), simplicity: score() } });
 const finding = (extra: object = {}) => ({ path: "src/a.ts", line: 10, severity: "major", confidence: "sure", title: "Bad thing", body: "This breaks the save.", ...extra });
 
-test("a structured review needs valid findings, a summary, and four scores from 1 to 10", () => {
+test("a structured review needs valid findings, a summary, and valid scores when provided", () => {
 	expect(parseReview(input()).findings).toEqual([]);
+	expect(parseReview({ findings: [], summary: "Looks fine." })).toEqual({ findings: [], summary: "Looks fine." });
 	expect(parseReview(input([finding({ start_line: 8, confidence: "unsure", severity: "minor" })])).findings[0]).toMatchObject({ path: "src/a.ts", line: 10, start: 8, sure: false, severity: "minor" });
 	for (const bad of [
 		{ ...input(), findings: "none" },

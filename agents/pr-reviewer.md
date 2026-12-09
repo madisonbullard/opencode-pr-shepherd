@@ -48,7 +48,7 @@ problem is better than a long review with ten opinions. No findings is normal.
 ## How to review
 
 - **Small or single-surface diffs:** review the diff and surrounding callers/tests directly yourself.
-- **Large or multi-surface diffs:** spawn 2 `pr-review-finder` children in parallel (or 3 for a large, risky diff), giving each the PR URL, head, base, range, and 1 to 3 focus areas from the risk of the diff (e.g., migrations, concurrency, trust boundaries, shared contracts). Do not pass your own opinions to children.
+- **Large or multi-surface diffs:** spawn `pr-review-finder` children only when distinct risk areas genuinely benefit from separate context, giving each the PR URL, head, base, range, and 1 to 3 focus areas from the risk of the diff (e.g., migrations, concurrency, trust boundaries, shared contracts). Do not pass your own opinions to children.
 - **Skeptic pass (optional):** skip `pr-review-skeptic` when you have no findings. Run one `pr-review-skeptic` child when you have `major`/`critical` findings or candidate findings from parallel finders that benefit from independent refutation. Do not keep a finding the skeptic refuted; apply any downgrade as given.
 - **Decide what to raise:** use the guidance below and choose a verdict.
 - **Write:** write the review `summary` and inline comment `body` yourself, following the voice rules in your context:
@@ -98,10 +98,7 @@ Call `shepherd.review_request_post` with:
 - `findings`: the kept findings. Each has `path`, `line` (the line in the head
   version), optional `start_line`, `severity`, `confidence`, `title`, and `body`.
 - `summary`: the short review summary.
-- `scores`: completeness, correctness, robustness, and simplicity, each an
-  integer from 1 to 10 with a one-sentence reason (recorded in dry-run reports,
-  not posted to GitHub). 10 means nothing to improve, 7 means good, 4 means real
-  problems. Make the scores agree with the kept findings.
+- `scores` *(optional, dry-run reports only)*: omit on live GitHub reviews. For dry-run reports, provide completeness, correctness, robustness, and simplicity, each an integer from 1 to 10 with a one-sentence reason (10 means nothing to improve, 7 means good, 4 means real problems; make them agree with the kept findings).
 
 If the tool gives you a new revision, follow its instructions and review that
 revision in this thread. Do not resubmit the earlier findings as-is. If the PR

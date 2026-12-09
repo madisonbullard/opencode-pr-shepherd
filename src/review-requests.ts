@@ -156,7 +156,7 @@ export const SCORES = ["completeness", "correctness", "robustness", "simplicity"
 export type Scores = { [K in typeof SCORES[number]]: { score: number; reason: string } };
 export const VERDICTS = ["APPROVE", "COMMENT", "REQUEST_CHANGES"] as const;
 export type Verdict = typeof VERDICTS[number];
-export type Review = { verdict?: Verdict; findings: Finding[]; summary: string; scores: Scores };
+export type Review = { verdict?: Verdict; findings: Finding[]; summary: string; scores?: Scores };
 
 export function verdict(findings: readonly Pick<Finding, "severity" | "sure">[]): Verdict {
 	if (findings.every((finding) => finding.severity === "minor" || finding.severity === "nit")) return "APPROVE";
@@ -198,13 +198,17 @@ export function parseReview(input: unknown): Review {
 	if (requested !== undefined && (requested === "REQUEST_CHANGES") !== (verdict(findings) === "REQUEST_CHANGES")) {
 		throw new Error("Use REQUEST_CHANGES if and only if there is a sure major or critical finding.");
 	}
-	const given: { [name: string]: { score?: unknown; reason?: unknown } | undefined } = typeof raw.scores === "object" && raw.scores !== null ? Object.fromEntries(Object.entries(raw.scores)) : {};
-	const score = (name: typeof SCORES[number]) => {
-		const value = given[name];
-		if (typeof value?.score !== "number" || !Number.isInteger(value.score) || value.score < 1 || value.score > 10) throw new Error(`scores.${name}.score must be an integer from 1 to 10`);
-		return { score: value.score, reason: text(value.reason, `scores.${name}.reason`, 400) };
-	};
-	return { ...(requested === undefined ? {} : { verdict: requested }), findings, summary: text(raw.summary, "summary"), scores: { completeness: score("completeness"), correctness: score("correctness"), robustness: score("robustness"), simplicity: score("simplicity") } };
+	let scores: Scores | undefined;
+	if (raw.scores !== undefined) {
+		const given: { [name: string]: { score?: unknown; reason?: unknown } | undefined } = typeof raw.scores === "object" && raw.scores !== null ? Object.fromEntries(Object.entries(raw.scores)) : {};
+		const score = (name: typeof SCORES[number]) => {
+			const value = given[name];
+			if (typeof value?.score !== "number" || !Number.isInteger(value.score) || value.score < 1 || value.score > 10) throw new Error(`scores.${name}.score must be an integer from 1 to 10`);
+			return { score: value.score, reason: text(value.reason, `scores.${name}.reason`, 400) };
+		};
+		scores = { completeness: score("completeness"), correctness: score("correctness"), robustness: score("robustness"), simplicity: score("simplicity") };
+	}
+	return { ...(requested === undefined ? {} : { verdict: requested }), findings, summary: text(raw.summary, "summary"), ...(scores === undefined ? {} : { scores }) };
 }
 
 // The new-side line numbers that a patch shows. GitHub accepts inline comments only on these.

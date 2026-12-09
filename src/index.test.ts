@@ -1125,7 +1125,7 @@ test("the review post tool advertises an optional explicit verdict", async () =>
 		const input = app.toolInput("review_request_post");
 		expect(input).toMatchObject({
 			properties: { verdict: { type: "string", enum: ["APPROVE", "COMMENT", "REQUEST_CHANGES"] } },
-			required: ["head", "base", "findings", "summary", "scores"],
+			required: ["head", "base", "findings", "summary"],
 			additionalProperties: false,
 		});
 	} finally { await app.cleanup?.(); }
