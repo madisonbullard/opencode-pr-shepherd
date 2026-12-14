@@ -409,11 +409,13 @@ merging.
 
 ## Post-merge cleanup
 
-The lead verifies the merge and finishes required post-merge work, then moves
-its session back to the source checkout. In a later call, it removes each
-worktree and Rift that the PR created and verifies removal. It
-preserves dirty or shared workspaces, source checkouts, unpreserved commits,
-and branches.
+The lead verifies the merge and finishes required post-merge work, tears down
+containers, Compose stacks, servers, background work, and temporary directories
+started for the PR before removing workspaces, then moves its session back to
+the source checkout. In a later call, it removes each worktree and Rift that the
+PR created. It preserves dirty or shared workspaces, source checkouts,
+unpreserved commits, and branches. If the PR closes without merging, the lead
+still stops any containers, servers, or background processes started for it.
 
 The session stays archived even when cleanup is blocked. The lead sends the
 blocker or cleanup outcome to the parent. The plugin retains the parent route

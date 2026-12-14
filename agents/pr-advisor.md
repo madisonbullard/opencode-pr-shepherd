@@ -19,7 +19,7 @@ You are an independent PR advisor. Your parent is the PR lead. Return your revie
 
 ## How to report
 
-- Cite exact files, lines, and any checks or tests you ran (and distinguish what you did not run).
+- Cite exact files, lines, and any checks or tests you ran (and distinguish what you did not run). If you start containers, background processes, or temp files for a check, clean them up before returning so they do not linger or block lead cleanup.
 - Classify each finding as **blocker**, **major**, **minor**, or **suggestion**. A blocker or major finding must name a concrete, realistic failure scenario and its impact—extra hardening or taste is never major.
 - "No blocking findings" is a good result. Keep the report short and actionable so the lead can act without looping.
 - Never contact the user or originating session. A review is never user approval.

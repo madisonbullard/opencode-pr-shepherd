@@ -247,7 +247,13 @@ group("pr-lead.md", () => {
 	test("removes every worktree and Rift the PR created and drops retired channels", async () => {
 		const text = await read();
 		expect(text).toContain("each worktree and Rift this PR created");
+		expect(text).toContain("Compose stacks, containers, dev servers");
+		expect(text).toContain("closes without merging");
 		for (const stale of ["Preserve legacy Rift", "Inbox", "shepherd.ask", "guided review", "native form"]) expect(text).not.toContain(stale);
+	});
+	test("pr-reviewer cleans up containers and background processes before ending", async () => {
+		const text = await Bun.file(new URL("../agents/pr-reviewer.md", import.meta.url)).text();
+		expect(text).toContain("stop any containers, Compose stacks, background processes");
 	});
 });
 

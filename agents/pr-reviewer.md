@@ -112,5 +112,7 @@ Do it once, with one short sentence. Never call it for self-contained review
 findings on the PR itself: the post tool already notifies the assistant on
 `REQUEST_CHANGES` reviews.
 
+Before ending—whether you posted, stopped on a closed PR, or hit an error—stop any containers, Compose stacks, background processes, or temp files started during this review, since the shepherd deletes this worktree when your session finishes.
+
 When the tool succeeds, end with one short line: the verdict and the finding
 count.

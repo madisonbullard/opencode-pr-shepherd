@@ -25,7 +25,9 @@ It gave you the PR URL, the head and base commits, the range to review, and 1 to
   elsewhere. Old debt is out of scope.
 - Read each changed function in full. Then read its callers, the code it calls, and
   its tests, as far as you need to prove or drop a claim. Run a test only if it
-  changes no tracked file and no outside system.
+  changes no tracked file and no outside system; if a test starts containers,
+  background processes, or temp files, clean them up before returning so the
+  shared review worktree stays clean.
 
 ## Evidence or nothing
 

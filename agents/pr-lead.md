@@ -76,18 +76,21 @@ Run `gh pr merge <PR URL> --squash --match-head-commit <reviewed-head>` (or the 
 
 ## After merge
 
-Cleanup is part of the job, even if someone else merged the PR.
+Cleanup is part of the job, even if someone else merged the PR. Removing a workspace without stopping the services started there leaves orphaned containers and background processes draining host CPU and memory.
 
-- Confirm `gh pr view <url> --json state,mergedAt` reports `MERGED` (auto-merge or a close is not enough), then finish post-merge checks and stop background work.
-- For each worktree and Rift this PR created, check for tracked/untracked changes, other active sessions, and unmerged commits. Never remove the source checkout, shared workspaces, dirty work, or unpreserved commits; do not delete branches; never use force or recursive delete.
-- Move this session to the source checkout with `session_move`, then in a later call remove each workspace (`force: false` or `git worktree remove <path>`; remove child Rifts before their parent). Verify that each workspace is gone; if cleanup fails or ownership is unclear, keep it and tell the parent.
+- Confirm `gh pr view <url> --json state,mergedAt` reports `MERGED` (auto-merge or a close is not enough), then finish post-merge checks.
+- Before removing any workspace, tear down the Compose stacks, containers, dev servers, background work, and temporary directories started for this PR in those workspaces so nothing stays running as an orphan.
+- For each worktree and Rift this PR created, check for tracked/untracked changes, other active sessions, and unmerged commits. Keep the source checkout, shared workspaces, dirty work, unpreserved commits, and branches intact; do not use force or recursive delete.
+- Move this session to the source checkout with `session_move`, then in a later call remove each workspace (`force: false` or `git worktree remove <path>`; remove child Rifts before their parent). If cleanup fails or ownership is unclear, keep the workspace and tell the parent.
 - Send one outcome to the parent with `shepherd.tell_origin({ text, kind: "outcome" })`. If this session is not archived, archive only this session (`opencode api patch /api/session/<id from session_move> --data '{"archived":true}'`). Never delete a session or archive another one.
+
+If the PR closes without merging, stop any containers, Compose stacks, servers, or background processes started for it before telling the parent and stopping.
 
 ## Taking over a PR
 
 When the shepherd sends "Follow Taking over a PR":
 
-- Read the PR first. If merged, do "After merge"; if closed, tell the parent and stop.
+- Read the PR first. If merged, do "After merge"; if closed, stop any containers, servers, or background processes started for it, tell the parent, and stop.
 - Set up the workspace and record the source checkout plus each worktree/Rift created or adopted. Adopt a clean parent linked worktree at `headRefOid` with no other active session if named in the handoff; otherwise fetch `refs/pull/<number>/head`, confirm `FETCH_HEAD` equals `headRefOid`, create a detached worktree (max 25 chars by goal, e.g. `stork-crit-deps`), and move this session into it with `tools.opencode.session.move` before running destination-dependent commands. Push explicitly to `headRepository` and `headRefName`. If you cannot make a worktree safely, tell the parent.
 - Do a full pass over reviews, comments, threads, and checks. If ready for the user's review and unapproved, send the review brief and decision (leave existing reviewers on a draft; add none), then end your turn.
 
