@@ -897,6 +897,26 @@ test("lead trees cannot open user permission prompts, but parent agents can", as
 	} finally { await app.cleanup?.(); }
 });
 
+test("lead trees rewrite unscannable shell commands before managed policy can prompt", async () => {
+	const app = await harness();
+	try {
+		for (const [sessionID, agent, denied] of [["doc", "pr-lead", true], ["helper", "build", true], ["socket", "build", false]] as const) {
+			for (const reason of ["unterminated-quote", "compound-command", "command-substitution", undefined]) {
+				const event: PermissionEvent = {
+					sessionID: sessionID as PermissionEvent["sessionID"], agent: agent as PermissionEvent["agent"],
+					action: "shell", effect: "allow", resources: ["git status"], metadata: reason ? { reason } : undefined,
+				};
+				for (const hook of app.hooks) await hook(event);
+				expect(event.effect).toBe(denied && reason ? "deny" : "allow");
+				if (denied && reason) {
+					expect(event.message).toContain(reason);
+					expect(event.message).toContain("rewrite");
+				}
+			}
+		}
+	} finally { await app.cleanup?.(); }
+});
+
 test("completed leads can still send cleanup blockers without appearing in active inventory", async () => {
 	const app = await harness({ entries: [entries[1]] });
 	try {

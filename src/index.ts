@@ -729,6 +729,12 @@ export default Plugin.define({
 				event.message = "PR shepherd routing guard: use shepherd.send or shepherd.tell_origin, not session API writes.";
 				return;
 			}
+			// Managed shell policy can require approval after this hook, even on an allow.
+			const reason = event.metadata?.reason;
+			if (typeof reason === "string" && (event.agent === LEAD || await ownedFor(event.sessionID))) {
+				event.effect = "deny";
+				event.message = `Shell scanner: ${reason}. Check quoting and rewrite as simple separate commands without substitutions. If still blocked, use shepherd.tell_origin.`;
+			}
 		});
 
 		// Parent contact is explicit. GitHub polling never calls this helper.
