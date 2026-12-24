@@ -2,7 +2,7 @@
 
 An [OpenCode](https://opencode.ai) plugin that gives each pull request its own
 `pr-lead` agent session. The plugin watches GitHub and wakes the lead only for
-material changes. The lead plans and fixes the PR, handles CI and feedback,
+material changes. The lead investigates CI and feedback, requests edits from the parent,
 and makes review decisions with input from independent advisors. The session
 that opened the PR stays the parent agent and handles all contact with the user.
 
@@ -290,6 +290,13 @@ Keep these short. Tests check size limits for the lead prompt, digests, tool
 descriptions, and fixed messages.
 
 ## Questions, approvals, and actionable updates
+
+The parent remains the author across all its PRs. Leads group needed edits in
+`shepherd.tell_origin` messages with `kind: "change_request"`, the head SHA,
+worktree path and evidence. The parent coordinates related changes, tests and
+pushes them, then replies with `shepherd.send`. The lead verifies the result
+before resolving threads or merging. Edit permissions and guards against common
+Git writes help prevent mistakes; shell access is not sandboxed.
 
 Leads never ask the user for input. They send each question, compact review
 scorecard, decision, blocker, or outcome to the parent with

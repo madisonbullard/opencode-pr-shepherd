@@ -45,10 +45,23 @@ const STALE_MS = 3 * POLL_MS;
 const PULSE_SOURCE = "pr-shepherd";
 const LEAD = "pr-lead";
 const ADVISOR = "pr-advisor";
+function changesBranch(command: string): boolean {
+	return segments(command).some(segment => {
+		const args = words(segment);
+		if (args[0] === "gh") return args[1] === "pr" && args[2] === "update-branch";
+		if (args[0] !== "git") return false;
+		let i = 1;
+		while (args[i]?.startsWith("-")) i += ["-C", "-c", "--git-dir", "--work-tree"].includes(args[i]) ? 2 : 1;
+		return ["add", "apply", "am", "commit", "push", "rebase", "merge", "cherry-pick", "revert", "reset", "restore", "pull"].includes(args[i]);
+	});
+}
+
 const SUBAGENT_RULE = "You work for a PR lead. Return results to it. Never ask the user.";
 const originRules = (user: string) => `## Pull requests
 
-Before opening a PR, check the closest existing prior art in the repo and keep the change minimal. Open every new pull request as a draft (\`gh pr create --draft\`) with no reviewers. After \`gh pr create\`, the PR shepherd gives the PR to a new archived \`pr-lead\` session that owns it through merge and cleanup. Tell ${user}, and do not edit the PR here unless they ask. Stop any containers, servers, or temp workspaces you started outside the adopted PR worktree so they are not orphaned. If you open a PR another way, or ${user} asks you to shepherd one, call \`shepherd.track\` with its URL.
+Before opening a PR, check the closest existing prior art in the repo and keep the change minimal. Open every new pull request as a draft (\`gh pr create --draft\`) with no reviewers. After \`gh pr create\`, the PR shepherd gives the PR to a new archived \`pr-lead\` session that owns review through merge and cleanup. Tell ${user}. Stop any containers, servers, or temp workspaces you started outside the adopted PR worktree so they are not orphaned. If you open a PR another way, or ${user} asks you to shepherd one, call \`shepherd.track\` with its URL.
+
+You remain the sole author. Handle change_request messages autonomously, grouping related requests across PRs. Verify the PR is open and the lead's worktree is clean at the current head before editing; reconcile stale requests first. Coordinate with the lead before using its worktree, preserve unrelated work, test, commit with Conventional Commits and push explicitly to the PR head repository and branch. Reply via \`shepherd.send\` with the SHA and checks or explain why no change was made. Ask ${user} only for genuine decisions. A change request grants no approval.
 
 You stay the parent agent. Use the \`question\` tool when a lead needs a decision or input from ${user}, and report verified outcomes in normal chat—do not echo routine "no action needed" or intermediate updates. Use \`shepherd.send\` to relay ${user}'s explicit approvals or instructions to a PR lead (never to already-merged or closed PRs). Keep the PR-title Markdown link when you mention a PR. In a \`question\` form, use plain text and a short ID such as \`owner/repo#123\`. When ${user} asks for next steps on PRs, call \`shepherd.request_next_steps\` for each tracked lead.`;
 
@@ -391,12 +404,12 @@ export default Plugin.define({
 			});
 			editor.add({
 				name: "tell_origin",
-				description: "PR lead only: send the parent a question, decision, blocker, or outcome. Never a status or no-change note.",
+				description: "PR lead only: request edits with change_request or send a question, decision, blocker, or outcome. Never a status or no-change note.",
 				input: {
 					type: "object",
 					properties: {
 						text: { type: "string", description: "The message, led by the decision or new fact" },
-						kind: { type: "string", enum: ["decision", "blocker", "outcome"], description: "Use 'outcome' for merge/close completions so rapid bursts batch cleanly" },
+						kind: { type: "string", enum: ["change_request", "decision", "blocker", "outcome"], description: "Use change_request for all edits and outcome for merge/close completions" },
 					},
 					required: ["text"],
 					additionalProperties: false,
@@ -406,7 +419,7 @@ export default Plugin.define({
 					const raw: { text?: unknown; kind?: unknown } = typeof input === "object" && input !== null ? input : {};
 					const text = raw.text;
 					if (typeof text !== "string" || text.trim() === "") throw new Error("text must be a non-empty string");
-					const kind = raw.kind === "outcome" || raw.kind === "blocker" || raw.kind === "decision" ? raw.kind : "decision";
+					const kind = raw.kind;
 					const entry = await ownedFor(context.sessionID);
 					if (!entry) throw new Error("This session tracks no PR.");
 					if (!entry.origin) throw new Error(`${label(entry.pr)} has no originating session to tell.`);
@@ -429,7 +442,10 @@ export default Plugin.define({
 						}
 						return { content: `Queued outcome for session ${entry.origin}.` };
 					}
-					const sent = await tellOrigin(entry, `PR lead update for [${title}](${entry.pr.url}):\n\n${cleaned}`, context.sessionID);
+					const header = kind === "change_request"
+						? `PR lead change_request (handle edits yourself and reply via shepherd.send to ${entry.sessionID}; no approval implied)`
+						: "PR lead update";
+					const sent = await tellOrigin(entry, `${header} for [${title}](${entry.pr.url}):\n\n${cleaned}`, context.sessionID);
 					if (!sent) throw new Error(`Could not reach session ${entry.origin}; see the shepherd error log.`);
 					return { content: `Sent to session ${entry.origin}.` };
 				},
@@ -669,6 +685,9 @@ export default Plugin.define({
 			if (event.agent === ADVISOR && ["shepherd_tell_origin", "shepherd_send", "shepherd_track", "shepherd_untrack"].includes(event.tool)) throw new ToolError({ message: "Advisors return their review directly to the PR lead." });
 			if (event.tool === "shepherd_ask" || (event.tool === "question" && (event.agent === LEAD || event.agent === ADVISOR || await ownedFor(event.sessionID)))) throw new ToolError({ message: "Do not ask the user. Send the question to the parent with shepherd.tell_origin." });
 			const command = event.tool === "shell" && typeof event.input === "object" && event.input !== null && "command" in event.input ? event.input.command : undefined;
+			if ((["patch", "edit", "write", "apply_patch"].includes(event.tool) || (typeof command === "string" && changesBranch(command))) && (event.agent === LEAD || await ownedFor(event.sessionID))) {
+				throw new ToolError({ message: "Only the parent edits PR code. Use shepherd.tell_origin with kind: change_request." });
+			}
 			if (event.tool !== INBOX_TOOL && !(typeof command === "string" && inboxCommand(command))) return;
 			throw new ToolError({ message: INBOX_BLOCKED });
 		});

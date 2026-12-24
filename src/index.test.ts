@@ -382,6 +382,22 @@ test("agent prompts hold the lead and advisor rules; only top-level origins get 
 	} finally { await app.cleanup?.(); }
 });
 
+test("leads send edits to the author and retain delivery tools", async () => {
+	const app = await harness();
+	try {
+		await app.call("tell_origin", { kind: "change_request", text: "Fix validation at abc" }, "doc");
+		expect(app.sent[0].text).toContain("change_request");
+		expect(app.sent[0].text).toContain("Fix validation at abc");
+		expect(app.sent[0].text).toContain("doc");
+		await expect(app.before("patch", {}, "doc")).rejects.toThrow("change_request");
+		for (const command of ["git -C repo push origin HEAD", "git commit -am fix", "gh pr update-branch"]) {
+			await expect(app.before("shell", { command }, "doc")).rejects.toThrow("change_request");
+		}
+		await app.before("shell", { command: "gh pr merge --squash" }, "doc");
+		await app.before("shell", { command: "git push" }, "socket", "build");
+	} finally { await app.cleanup?.(); }
+});
+
 test("tool descriptions stay short and tell_origin adds the PR-title link", async () => {
 	const app = await harness();
 	try {
@@ -395,13 +411,13 @@ test("tool descriptions stay short and tell_origin adds the PR-title link", asyn
 	} finally { await app.cleanup?.(); }
 });
 
-test("existing leads with saved execution state can plan and act directly", async () => {
+test("existing leads with saved execution state can investigate but cannot edit", async () => {
 	const stored = new Map<string, unknown>([["execution/doc/enabled", true], ["execution/doc/plan", { inFlight: { id: "old" } }]]);
 	const app = await harness({ stored });
 	try {
 		await app.modelContext("doc");
 		await app.before("shell", { command: "git status --short" }, "doc");
-		await app.before("patch", {}, "doc");
+		await expect(app.before("patch", {}, "doc")).rejects.toThrow("change_request");
 		expect(app.toolDescription("work_plan")).toBeUndefined();
 		expect(app.sent).toEqual([]);
 	} finally { await app.cleanup?.(); }
