@@ -292,7 +292,7 @@ descriptions, and fixed messages.
 ## Questions, approvals, and actionable updates
 
 The parent remains the author across all its PRs. Leads group needed edits in
-`shepherd.tell_origin` messages with `kind: "change_request"`, the head SHA,
+`shepherd.tell_origin` messages with `kind: "change_request"`, the full reviewed SHA in `head`,
 worktree path and evidence. The parent coordinates related changes, tests and
 pushes them, then replies with `shepherd.send`. The lead verifies the result
 before resolving threads or merging. Edit permissions and guards against common

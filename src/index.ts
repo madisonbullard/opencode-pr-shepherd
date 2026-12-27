@@ -410,13 +410,14 @@ export default Plugin.define({
 					properties: {
 						text: { type: "string", description: "The message, led by the decision or new fact" },
 						kind: { type: "string", enum: ["change_request", "decision", "blocker", "outcome"], description: "Use change_request for all edits and outcome for merge/close completions" },
+						head: { type: "string", description: "Full reviewed PR head SHA; required for change_request" },
 					},
 					required: ["text"],
 					additionalProperties: false,
 				},
 				options: { namespace: "shepherd", codemode: true },
 				async execute(input, context) {
-					const raw: { text?: unknown; kind?: unknown } = typeof input === "object" && input !== null ? input : {};
+					const raw: { text?: unknown; kind?: unknown; head?: unknown } = typeof input === "object" && input !== null ? input : {};
 					const text = raw.text;
 					if (typeof text !== "string" || text.trim() === "") throw new Error("text must be a non-empty string");
 					const kind = raw.kind;
@@ -442,9 +443,17 @@ export default Plugin.define({
 						}
 						return { content: `Queued outcome for session ${entry.origin}.` };
 					}
-					const header = kind === "change_request"
-						? `PR lead change_request (handle edits yourself and reply via shepherd.send to ${entry.sessionID}; no approval implied)`
-						: "PR lead update";
+					let header = "PR lead update";
+					if (kind === "change_request") {
+						const head = raw.head;
+						if (typeof head !== "string" || !/^[0-9a-f]{40}$/i.test(head)) throw new Error("change_request requires the full reviewed PR head SHA in head.");
+						const session = await ctx.session.get({ sessionID: entry.sessionID });
+						const signal = AbortSignal.any([context.signal, AbortSignal.timeout(15_000)]);
+						const { state, headRefOid } = JSON.parse(await run("gh", ["pr", "view", entry.pr.url, "--json", "state,headRefOid"], session.location.directory, signal));
+						if (state !== "OPEN") throw new Error("Change request not sent: this PR is no longer open.");
+						if (head.toLowerCase() !== headRefOid) throw new Error(`Change request not sent: GitHub now reports head ${headRefOid}. Review the finding against the latest head before retrying.`);
+						header = `PR lead change_request (reviewed head ${head}; verify it is still current, handle any still-needed edits yourself, and reply via shepherd.send to ${entry.sessionID}; no approval implied)`;
+					}
 					const sent = await tellOrigin(entry, `${header} for [${title}](${entry.pr.url}):\n\n${cleaned}`, context.sessionID);
 					if (!sent) throw new Error(`Could not reach session ${entry.origin}; see the shepherd error log.`);
 					return { content: `Sent to session ${entry.origin}.` };

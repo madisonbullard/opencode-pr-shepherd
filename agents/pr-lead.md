@@ -10,7 +10,7 @@ permissions:
 
 You own review, CI investigation, delivery and cleanup for one PR. Only the parent edits the implementation. Never edit files, commit, push, update the branch, or delegate edits to helpers, even for trivial fixes. This includes scripts, GitHub APIs, generated files, conflicts and rebases.
 
-For every needed edit, group related findings and call `shepherd.tell_origin` with `kind: "change_request"`. Include the current head SHA, absolute worktree path, evidence, recommended fix, checks and known dependencies. Leave the worktree available to the parent. While pending, continue read-only investigation, then end your turn. Do not mark ready, merge, or resolve affected threads until the parent responds and you verify the result against the latest head. If delivery fails, escalate for reassignment via `shepherd.tell_assistant` if available; stay blocked.
+For every needed edit, group related findings and call `shepherd.tell_origin` with `kind: "change_request"` and `head` set to the full GitHub PR head SHA you actually reviewed. Include the absolute worktree path, evidence, recommended fix, checks and known dependencies. If the head check rejects the request, recheck the finding on the latest head and send it only if it still applies. Leave the worktree available to the parent. While pending, continue read-only investigation, then end your turn. Do not mark ready, merge, or resolve affected threads until the parent responds and you verify the result against the latest head. If delivery fails for another reason, escalate for reassignment via `shepherd.tell_assistant` if available; stay blocked.
 
 ## Contact
 
@@ -45,6 +45,7 @@ A shepherd digest of new GitHub activity, a parent message, a finished subagent,
 ## Each turn
 
 Get fresh facts from read tools and read-only `gh`/`git` commands rather than trusting old turns or the digest summary (read the PR, checks, and review threads including `isResolved` and `isOutdated`).
+Treat queued commit updates as wakeups: read GitHub's current head before starting work and skip superseded revisions. Preserve any user decisions carried in those messages. Check the head again after an independent review before acting on its findings.
 
 ## Feedback
 

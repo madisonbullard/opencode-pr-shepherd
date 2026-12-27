@@ -383,10 +383,16 @@ test("agent prompts hold the lead and advisor rules; only top-level origins get 
 });
 
 test("leads send edits to the author and retain delivery tools", async () => {
+	const head = "a".repeat(40);
+	const cli = commands(undefined, JSON.stringify({ state: "OPEN", headRefOid: head }));
 	const app = await harness();
 	try {
-		await app.call("tell_origin", { kind: "change_request", text: "Fix validation at abc" }, "doc");
+		await expect(app.call("tell_origin", { kind: "change_request", text: "Missing head" }, "doc")).rejects.toThrow("head");
+		await expect(app.call("tell_origin", { kind: "change_request", head: "b".repeat(40), text: "Old finding" }, "doc")).rejects.toThrow(head);
+		expect(app.sent).toEqual([]);
+		await app.call("tell_origin", { kind: "change_request", head, text: "Fix validation at abc" }, "doc");
 		expect(app.sent[0].text).toContain("change_request");
+		expect(app.sent[0].text).toContain(head);
 		expect(app.sent[0].text).toContain("Fix validation at abc");
 		expect(app.sent[0].text).toContain("doc");
 		await expect(app.before("patch", {}, "doc")).rejects.toThrow("change_request");
@@ -395,7 +401,7 @@ test("leads send edits to the author and retain delivery tools", async () => {
 		}
 		await app.before("shell", { command: "gh pr merge --squash" }, "doc");
 		await app.before("shell", { command: "git push" }, "socket", "build");
-	} finally { await app.cleanup?.(); }
+	} finally { await app.cleanup?.(); cli.restore(); }
 });
 
 test("tool descriptions stay short and tell_origin adds the PR-title link", async () => {
