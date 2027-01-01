@@ -384,17 +384,24 @@ test("agent prompts hold the lead and advisor rules; only top-level origins get 
 
 test("leads send edits to the author and retain delivery tools", async () => {
 	const head = "a".repeat(40);
-	const cli = commands(undefined, JSON.stringify({ state: "OPEN", headRefOid: head }));
-	const app = await harness();
+	const cli = commands(undefined, JSON.stringify({ state: "OPEN", headRefOid: head, additions: 3200, deletions: 900 }));
+	const trackedWithBaseline: Tracked[] = [{ ...entries[0], baseline: { additions: 1000, deletions: 4000 } }];
+	const app = await harness({ entries: trackedWithBaseline });
 	try {
 		await expect(app.call("tell_origin", { kind: "change_request", text: "Missing head" }, "doc")).rejects.toThrow("head");
 		await expect(app.call("tell_origin", { kind: "change_request", head: "b".repeat(40), text: "Old finding" }, "doc")).rejects.toThrow(head);
 		expect(app.sent).toEqual([]);
-		await app.call("tell_origin", { kind: "change_request", head, text: "Fix validation at abc" }, "doc");
+		const first = await app.call("tell_origin", { kind: "change_request", head, text: "Fix validation at abc" }, "doc");
+		expect(first.content).toContain("diff +3200/-900, was +1000/-4000 at handoff; change_request #1");
 		expect(app.sent[0].text).toContain("change_request");
 		expect(app.sent[0].text).toContain(head);
+		expect(app.sent[0].text).toContain("diff +3200/-900, was +1000/-4000 at handoff; change_request #1");
+		expect(app.sent[0].text).toContain("decline with rationale");
 		expect(app.sent[0].text).toContain("Fix validation at abc");
 		expect(app.sent[0].text).toContain("doc");
+		const second = await app.call("tell_origin", { kind: "change_request", head, text: "Follow-up" }, "doc");
+		expect(second.content).toContain("change_request #2");
+		expect(app.sent[1].text).toContain("change_request #2");
 		await expect(app.before("patch", {}, "doc")).rejects.toThrow("change_request");
 		for (const command of ["git -C repo push origin HEAD", "git commit -am fix", "gh pr update-branch"]) {
 			await expect(app.before("shell", { command }, "doc")).rejects.toThrow("change_request");
@@ -1086,7 +1093,7 @@ test("handoff records a linked author worktree and tells the new lead to adopt i
 	git(repo, "worktree", "add", "--detach", linked, "HEAD");
 
 	const tools = commands();
-	const pr = { url: "https://github.com/acme/wt/pull/5", title: "feat: linked" };
+	const pr = { url: "https://github.com/acme/wt/pull/5", title: "feat: linked", additions: 120, deletions: 450 };
 	writeFileSync(join(state, "gh"), `#!/bin/sh\nif [ "$1" = "pr" ]; then printf '%s\\n' '${JSON.stringify(pr)}'; else printf '%s\\n' '${graphql}'; fi\n`, { mode: 0o700 });
 	const stored = new Map<string, unknown>([["pulse", Date.now()]]);
 	const app = await harness({ stored, sessionDirectory: linked });
@@ -1094,6 +1101,8 @@ test("handoff records a linked author worktree and tells the new lead to adopt i
 		await app.call("track", { pr: pr.url }, "socket");
 		const saved = stored.get("pr/acme/wt/5") as Tracked;
 		expect(saved.worktree).toBeTruthy();
+		expect(saved.baseline).toEqual({ additions: 120, deletions: 450 });
+		expect(app.sent[0].text).toContain("Initial diff: +120/-450.");
 		expect(app.sent[0].text).toContain("Parent linked worktree:");
 		expect(app.sent[0].text).toContain("Adopt it directly");
 	} finally { await app.cleanup?.(); tools.restore(); }

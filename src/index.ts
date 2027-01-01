@@ -11,14 +11,17 @@ import {
 	createdPullRequest,
 	decodeTracked,
 	describe,
+	formatChangeSignal,
 	INBOX_TOOL,
 	key,
 	label,
+	parseDiffStat,
 	parsePullRequest,
 	prArgument,
 	segments,
 	TRACKED,
 	words,
+	type DiffStat,
 	type PullRequest,
 	type Tracked,
 } from "./core";
@@ -61,7 +64,7 @@ const originRules = (user: string) => `## Pull requests
 
 Before opening a PR, check the closest existing prior art in the repo and keep the change minimal. Open every new pull request as a draft (\`gh pr create --draft\`) with no reviewers. After \`gh pr create\`, the PR shepherd gives the PR to a new archived \`pr-lead\` session that owns review through merge and cleanup. Tell ${user}. Stop any containers, servers, or temp workspaces you started outside the adopted PR worktree so they are not orphaned. If you open a PR another way, or ${user} asks you to shepherd one, call \`shepherd.track\` with its URL.
 
-You remain the sole author. Handle change_request messages autonomously, grouping related requests across PRs. Verify the PR is open and the lead's worktree is clean at the current head before editing; reconcile stale requests first. Coordinate with the lead before using its worktree, preserve unrelated work, test, commit with Conventional Commits and push explicitly to the PR head repository and branch. Reply via \`shepherd.send\` with the SHA and checks or explain why no change was made. Ask ${user} only for genuine decisions. A change request grants no approval.
+You remain the sole author and own the PR's scope and simplicity. Handle valid change_request messages autonomously, grouping related requests across PRs, and decline speculative edge cases or over-engineering via \`shepherd.send\` when the added complexity outweighs the value. Prefer deleting or narrowing code over adding new state or machinery. If a request would materially grow the diff, introduce new persistence or abstractions, or reverse the PR's goal—especially after ${user} has approved—stop and ask ${user} with \`question\` before editing. Verify the PR is open and the lead's worktree is clean at the current head before editing; reconcile stale requests first. Coordinate with the lead before using its worktree, preserve unrelated work, test, commit with Conventional Commits and push explicitly to the PR head repository and branch. Reply via \`shepherd.send\` with the SHA and checks or explain why no change was made. A change request grants no approval.
 
 You stay the parent agent. Use the \`question\` tool when a lead needs a decision or input from ${user}, and report verified outcomes in normal chat—do not echo routine "no action needed" or intermediate updates. Use \`shepherd.send\` to relay ${user}'s explicit approvals or instructions to a PR lead (never to already-merged or closed PRs). Keep the PR-title Markdown link when you mention a PR. In a \`question\` form, use plain text and a short ID such as \`owner/repo#123\`. When ${user} asks for next steps on PRs, call \`shepherd.request_next_steps\` for each tracked lead.`;
 
@@ -83,8 +86,10 @@ async function run(command: string, args: readonly string[], cwd: string, signal
 // Only a missing session ends tracking. A failed lookup is tried again on the next pulse.
 const missing = (error: unknown) => typeof error === "object" && error !== null && "_tag" in error && error._tag === "Session.NotFoundError";
 
-async function view(pr: string, cwd: string, signal: AbortSignal): Promise<PullRequest> {
-	return parsePullRequest(await run("gh", ["pr", "view", pr, "--json", "url,title"], cwd, signal));
+async function view(pr: string, cwd: string, signal: AbortSignal): Promise<{ pr: PullRequest; baseline?: DiffStat }> {
+	const output = await run("gh", ["pr", "view", pr, "--json", "url,title,additions,deletions"], cwd, signal);
+	const baseline = parseDiffStat(output);
+	return { pr: parsePullRequest(output), ...(baseline ? { baseline } : {}) };
 }
 
 // Plugin console output does not reach the service log, so errors also go to a small file.
@@ -164,6 +169,7 @@ export default Plugin.define({
 			await ctx.storage.remove(`review-recovery/${key(pr)}`);
 			await ctx.storage.remove(`retry/${key(pr)}`);
 			await ctx.storage.remove(`approval/pr/${key(pr)}`);
+			await ctx.storage.remove(`change-requests/${key(pr)}`);
 		}
 
 		await ctx.rpc.register(Activity, {
@@ -266,7 +272,7 @@ export default Plugin.define({
 			}
 		}
 
-		async function attach(sessionID: string, pr: PullRequest, cwd: string, signal: AbortSignal, origin: string | null, worktree?: string) {
+		async function attach(sessionID: string, pr: PullRequest, cwd: string, signal: AbortSignal, origin: string | null, worktree?: string, initialDiff?: DiffStat) {
 			const entries = await watching();
 			const other = entries.find((entry) => entry.sessionID === sessionID && key(entry.pr) !== key(pr));
 			if (other) throw new Error(`This session already tracks ${label(other.pr)}. Untrack it first: one PR per session.`);
@@ -276,12 +282,14 @@ export default Plugin.define({
 				if (!snapshot) throw new Error(`GitHub returned no data for ${label(pr)}`);
 				await ctx.storage.set(`cursor/${key(pr)}`, baseline(snapshot));
 			}
+			const savedBaseline = previous?.baseline ?? initialDiff;
 			const entry: Tracked = {
 				pr,
 				sessionID,
 				origin: origin ?? previous?.origin ?? null,
 				trackedAt: previous?.trackedAt ?? new Date().toISOString(),
 				...(worktree ?? previous?.worktree ? { worktree: worktree ?? previous?.worktree } : {}),
+				...(savedBaseline ? { baseline: savedBaseline } : {}),
 			};
 			await ctx.storage.set(`${TRACKED}${key(pr)}`, entry);
 			await ctx.storage.remove(`closed/${key(pr)}`);
@@ -292,7 +300,7 @@ export default Plugin.define({
 		// A PR opened or tracked by another agent gets its own new pr-lead session. Switching the
 		// agent of the existing session would break: Anthropic rejects old thinking blocks once
 		// the system prompt and tools change.
-		async function handoff(fromSessionID: string, pr: PullRequest, cwd: string, signal: AbortSignal): Promise<string> {
+		async function handoff(fromSessionID: string, pr: PullRequest, cwd: string, signal: AbortSignal, initialDiff?: DiffStat): Promise<string> {
 			const from = await ctx.session.get({ sessionID: fromSessionID });
 			// `gh pr create` for a branch that has a PR prints the existing PR's URL.
 			const owner = (await watching()).find((entry) => key(entry.pr) === key(pr));
@@ -305,7 +313,7 @@ export default Plugin.define({
 				if (alive) return owner.sessionID;
 			}
 			if (from.agent === LEAD) {
-				await attach(from.id, pr, cwd, signal, null);
+				await attach(from.id, pr, cwd, signal, null, undefined, initialDiff);
 				return from.id;
 			}
 			let summaryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -345,11 +353,12 @@ export default Plugin.define({
 				throw new Error(`Could not archive new PR lead ${lead.id}; no task was sent. ${error instanceof Error ? error.message : String(error)}`);
 			}
 			const authorWorktree = await linkedWorktree(cwd, signal);
-			await attach(lead.id, pr, cwd, signal, from.id, authorWorktree);
+			await attach(lead.id, pr, cwd, signal, from.id, authorWorktree, initialDiff);
 			const worktreeSection = authorWorktree
 				? `\n\nParent linked worktree: ${authorWorktree}. Adopt it directly if clean and at the PR head (and record it for post-merge cleanup), instead of creating a second worktree.`
 				: "";
-			await sendAgent(from.id, lead.id, `You now own ${label(pr)} (${pr.url}). Follow "Taking over a PR".\n\nSummary from the parent:\n${context || "(none; read the PR description and commits)"}${worktreeSection}`);
+			const diffSection = initialDiff ? `\n\nInitial diff: +${initialDiff.additions}/-${initialDiff.deletions}.` : "";
+			await sendAgent(from.id, lead.id, `You now own ${label(pr)} (${pr.url}). Follow "Taking over a PR".\n\nSummary from the parent:\n${context || "(none; read the PR description and commits)"}${diffSection}${worktreeSection}`);
 			return lead.id;
 		}
 
@@ -378,8 +387,8 @@ export default Plugin.define({
 				options: { namespace: "shepherd", codemode: true },
 				async execute(input, context) {
 					const session = await ctx.session.get({ sessionID: context.sessionID });
-					const pr = await view(prArgument(input), session.location.directory, context.signal);
-					const lead = await handoff(await root(context.sessionID), pr, session.location.directory, context.signal);
+					const { pr, baseline: initialDiff } = await view(prArgument(input), session.location.directory, context.signal);
+					const lead = await handoff(await root(context.sessionID), pr, session.location.directory, context.signal, initialDiff);
 					return {
 						content:
 							lead === context.sessionID
@@ -395,7 +404,7 @@ export default Plugin.define({
 				options: { namespace: "shepherd", codemode: true },
 				async execute(input, context) {
 					const session = await ctx.session.get({ sessionID: context.sessionID });
-					const pr = await view(prArgument(input), session.location.directory, context.signal);
+					const { pr } = await view(prArgument(input), session.location.directory, context.signal);
 					const owner = (await watching()).find((entry) => key(entry.pr) === key(pr));
 					if (owner) await (await routes()).assertRoute(context.sessionID, owner.sessionID);
 					await forget(pr);
@@ -444,19 +453,28 @@ export default Plugin.define({
 						return { content: `Queued outcome for session ${entry.origin}.` };
 					}
 					let header = "PR lead update";
+					let changeCountKey: string | undefined;
+					let nextChangeCount: number | undefined;
+					let changeSignal = "";
 					if (kind === "change_request") {
 						const head = raw.head;
 						if (typeof head !== "string" || !/^[0-9a-f]{40}$/i.test(head)) throw new Error("change_request requires the full reviewed PR head SHA in head.");
 						const session = await ctx.session.get({ sessionID: entry.sessionID });
 						const signal = AbortSignal.any([context.signal, AbortSignal.timeout(15_000)]);
-						const { state, headRefOid } = JSON.parse(await run("gh", ["pr", "view", entry.pr.url, "--json", "state,headRefOid"], session.location.directory, signal));
+						const viewOut = await run("gh", ["pr", "view", entry.pr.url, "--json", "state,headRefOid,additions,deletions"], session.location.directory, signal);
+						const { state, headRefOid } = JSON.parse(viewOut);
 						if (state !== "OPEN") throw new Error("Change request not sent: this PR is no longer open.");
 						if (head.toLowerCase() !== headRefOid) throw new Error(`Change request not sent: GitHub now reports head ${headRefOid}. Review the finding against the latest head before retrying.`);
-						header = `PR lead change_request (reviewed head ${head}; verify it is still current, handle any still-needed edits yourself, and reply via shepherd.send to ${entry.sessionID}; no approval implied)`;
+						changeCountKey = `change-requests/${key(entry.pr)}`;
+						const prevCount = await ctx.storage.get(changeCountKey);
+						nextChangeCount = typeof prevCount === "number" && Number.isInteger(prevCount) && prevCount >= 0 ? prevCount + 1 : 1;
+						changeSignal = formatChangeSignal(parseDiffStat(viewOut), entry.baseline, nextChangeCount);
+						header = `PR lead change_request (reviewed head ${head}; ${changeSignal}; verify it is still current, handle valid edits yourself or decline with rationale via shepherd.send to ${entry.sessionID}; no approval implied)`;
 					}
 					const sent = await tellOrigin(entry, `${header} for [${title}](${entry.pr.url}):\n\n${cleaned}`, context.sessionID);
 					if (!sent) throw new Error(`Could not reach session ${entry.origin}; see the shepherd error log.`);
-					return { content: `Sent to session ${entry.origin}.` };
+					if (changeCountKey && nextChangeCount !== undefined) await ctx.storage.set(changeCountKey, nextChangeCount);
+					return { content: changeSignal ? `Sent to session ${entry.origin} (${changeSignal}).` : `Sent to session ${entry.origin}.` };
 				},
 			});
 			editor.add({
@@ -621,8 +639,8 @@ export default Plugin.define({
 				if (await trackedFor(sessionID)) return;
 				const session = await ctx.session.get({ sessionID });
 				const signal = AbortSignal.timeout(90_000);
-				const pr = await view(url, session.location.directory, signal);
-				const lead = await handoff(sessionID, pr, session.location.directory, signal);
+				const { pr, baseline: initialDiff } = await view(url, session.location.directory, signal);
+				const lead = await handoff(sessionID, pr, session.location.directory, signal, initialDiff);
 				if (lead === sessionID) return;
 				const note = `PR shepherd: new PR lead session ${lead} owns ${label(pr)}. Tell ${user}. Do not work on the PR here unless ${user} asks.`;
 				event.result = {

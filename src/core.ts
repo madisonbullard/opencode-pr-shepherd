@@ -9,6 +9,11 @@ export type PullRequest = {
 	title: string;
 };
 
+export type DiffStat = {
+	additions: number;
+	deletions: number;
+};
+
 export type Tracked = {
 	pr: PullRequest;
 	sessionID: string;
@@ -17,6 +22,8 @@ export type Tracked = {
 	trackedAt: string;
 	// Optional linked Git worktree created by the author before handoff.
 	worktree?: string;
+	// Diff size when first tracked, surfaced as an honest drift signal on later change requests.
+	baseline?: DiffStat;
 };
 
 export function key(pr: Pick<PullRequest, "owner" | "repo" | "number">): string {
@@ -148,6 +155,30 @@ export function parsePullRequest(output: string): PullRequest {
 	};
 }
 
+const isNonNegInt = (value: unknown): value is number =>
+	typeof value === "number" && Number.isInteger(value) && value >= 0;
+
+export function parseDiffStat(output: string): DiffStat | undefined {
+	let view: { additions?: unknown; deletions?: unknown };
+	try {
+		view = JSON.parse(output);
+	} catch {
+		return undefined;
+	}
+	if (!view || typeof view !== "object" || !isNonNegInt(view.additions) || !isNonNegInt(view.deletions)) return undefined;
+	return { additions: view.additions, deletions: view.deletions };
+}
+
+export function formatChangeSignal(current?: DiffStat, baseline?: DiffStat, count?: number): string {
+	const parts: string[] = [];
+	if (current) {
+		const diff = `diff +${current.additions}/-${current.deletions}`;
+		parts.push(baseline ? `${diff}, was +${baseline.additions}/-${baseline.deletions} at handoff` : diff);
+	}
+	if (isNonNegInt(count) && count > 0) parts.push(`change_request #${count}`);
+	return parts.join("; ");
+}
+
 export function prArgument(input: unknown): string {
 	const value = typeof input === "object" && input !== null && "pr" in input ? input.pr : undefined;
 	if (typeof value !== "string" || value.trim() === "") throw new Error("pr must be a non-empty string");
@@ -170,12 +201,17 @@ export function decodeTracked(value: unknown): Tracked | undefined {
 		return undefined;
 	}
 	const title = typeof pr.title === "string" ? pr.title : "";
+	const rawBase = entry.baseline as Partial<DiffStat> | undefined;
+	const baseline = rawBase && typeof rawBase === "object" && isNonNegInt(rawBase.additions) && isNonNegInt(rawBase.deletions)
+		? { additions: rawBase.additions, deletions: rawBase.deletions }
+		: undefined;
 	return {
 		pr: { owner: pr.owner, repo: pr.repo, number: pr.number, url: pr.url, title },
 		sessionID: entry.sessionID,
 		origin: typeof entry.origin === "string" ? entry.origin : null,
 		trackedAt: entry.trackedAt,
 		...(typeof entry.worktree === "string" && entry.worktree.trim() ? { worktree: entry.worktree.trim() } : {}),
+		...(baseline ? { baseline } : {}),
 	};
 }
 

@@ -233,6 +233,7 @@ group("pr-lead.md", () => {
 			"Do not send progress", "end your turn without a message", "Never wait or poll",
 			MARKER, "rate limiting", "Its existing findings, required checks, and human approvals still apply",
 			"pr-advisor", "simplicity and prior art", "Skip it for straightforward", "without converging",
+			"do not re-run it after routine review fixes", "stays simple and faithful to its approved goal",
 			"The user must explicitly approve", "A draft never gets reviewers",
 			"--match-head-commit", "reports `MERGED`", "force: false", "Leave this session archived", "Never delete a session or archive another one",
 			"detached worktree", "Never ask questions of human reviewers", "Never silently ignore", 'kind: "outcome"', "parent linked worktree",

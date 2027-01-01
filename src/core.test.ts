@@ -4,8 +4,10 @@ import {
 	decodeTracked,
 	describe,
 	expandSimpleVars,
+	formatChangeSignal,
 	isPullRequestURL,
 	key,
+	parseDiffStat,
 	parsePullRequest,
 	prArgument,
 	summary,
@@ -21,6 +23,27 @@ group("parsePullRequest", () => {
 	});
 	test("rejects output without a pull request URL", () => {
 		expect(() => parsePullRequest(JSON.stringify({ url: "https://github.com/Acme/claims/issues/1" }))).toThrow();
+	});
+});
+
+group("diff baseline and change_request signal", () => {
+	test("parses non-negative integer diff stats and ignores partial or malformed output", () => {
+		expect(parseDiffStat(JSON.stringify({ additions: 1124, deletions: 4532 }))).toEqual({ additions: 1124, deletions: 4532 });
+		expect(parseDiffStat(JSON.stringify({ additions: 0, deletions: 0 }))).toEqual({ additions: 0, deletions: 0 });
+		expect(parseDiffStat(JSON.stringify({ url: pr.url, title: "fix: x" }))).toBeUndefined();
+		expect(parseDiffStat(JSON.stringify({ additions: -1, deletions: 2 }))).toBeUndefined();
+		expect(parseDiffStat("not json")).toBeUndefined();
+	});
+	test("formats diff growth and change_request count concisely", () => {
+		expect(formatChangeSignal({ additions: 6841, deletions: 4245 }, { additions: 1124, deletions: 4532 }, 4))
+			.toBe("diff +6841/-4245, was +1124/-4532 at handoff; change_request #4");
+		expect(formatChangeSignal({ additions: 50, deletions: 10 }, undefined, 1))
+			.toBe("diff +50/-10; change_request #1");
+		expect(formatChangeSignal(undefined, undefined, 2)).toBe("change_request #2");
+	});
+	test("decodeTracked preserves valid baseline and drops malformed baseline", () => {
+		expect(decodeTracked({ ...entry, baseline: { additions: 10, deletions: 20 } })?.baseline).toEqual({ additions: 10, deletions: 20 });
+		expect(decodeTracked({ ...entry, baseline: { additions: "bad" } })?.baseline).toBeUndefined();
 	});
 });
 

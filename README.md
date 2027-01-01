@@ -291,12 +291,17 @@ descriptions, and fixed messages.
 
 ## Questions, approvals, and actionable updates
 
-The parent remains the author across all its PRs. Leads group needed edits in
-`shepherd.tell_origin` messages with `kind: "change_request"`, the full reviewed SHA in `head`,
-worktree path and evidence. The parent coordinates related changes, tests and
-pushes them, then replies with `shepherd.send`. The lead verifies the result
-before resolving threads or merging. Edit permissions and guards against common
-Git writes help prevent mistakes; shell access is not sandboxed.
+The parent remains the author across all its PRs and owns each PR's scope and
+simplicity. Leads group needed edits in `shepherd.tell_origin` messages with
+`kind: "change_request"`, the full reviewed SHA in `head`, worktree path and
+evidence. Each `change_request` surfaces the PR's current diff size against its
+handoff baseline and request count so both agents can spot diff growth or churn
+immediately. The parent handles valid edits (or declines speculative/out-of-scope
+findings with rationale, and asks the user before expanding scope or reversing a
+simplification), tests and pushes them, then replies with `shepherd.send`. The
+lead verifies the result before resolving threads or merging. Edit permissions
+and guards against common Git writes help prevent mistakes; shell access is not
+sandboxed.
 
 Leads never ask the user for input. They send each question, compact review
 scorecard, decision, blocker, or outcome to the parent with
@@ -395,18 +400,21 @@ the lead handles it normally. It does not poll for a reset or ask for a waiver.
 
 ## Independent review
 
-Before asking the user to mark a PR ready (or after a major rewrite), the lead
-defaults to launching 1 fresh `pr-advisor` subagent on the PR diff with a
-neutral brief (goal, constraints, and exact head/base). The advisor checks
-**simplicity and prior art first**—what existing code in the repository can be
-reused and what can be deleted—along with real defects within scope.
+At most once before asking the user to mark a PR ready (and only again after a
+genuine architectural rewrite), the lead may launch 1 fresh `pr-advisor`
+subagent on the PR diff with a neutral brief (goal, constraints, and exact
+head/base). The advisor checks **simplicity and prior art first**—what existing
+code in the repository can be reused and what added state or machinery can be
+deleted—along with real defects within scope.
 
 The lead adds a second focused `pr-advisor` only for a distinct high-risk
 surface (such as rollout/deploy timing, auth/data integrity, or a cross-service
-contract). It skips review only for mechanical, low-risk changes with obvious
-precedent (such as typos or simple reverts) and records a one-sentence reason
-in its session. Review-fix loops are capped at 2 passes; if major issues remain,
-the lead stops looping and brings the tradeoff to the parent.
+contract). It skips advisor review for straightforward, well-tested, or
+mechanical changes, and does not re-run `pr-advisor` after routine review fixes
+or after the user and required reviewers have approved the PR (verifying
+targeted fixes directly against the diff, tests, and CI). If review fixes keep
+growing the diff without converging or drift from the approved goal, the lead
+stops looping and brings the tradeoff to the parent.
 
 Advisors are read-only and return plain Markdown directly to the lead. There
 is no mandatory domain catalog, numeric scorecard, saved round state, or
